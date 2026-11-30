@@ -1,0 +1,61 @@
+name: 빌드 및 릴리스
+
+# 릴리스(v1.0.1 같은 태그)를 발행하면 Windows용 exe를 만들어 릴리스에 올림 → 곰람이 자동 업데이트가 이걸 받아 감
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    working-directory: "[안전폴더]곰람이_업로드용/gomrami"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      FIREBASE_CONFIG: ${{ secrets.FIREBASE_CONFIG }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 버전 확인 (태그 = APP_VERSION)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $code = (Select-String -Path gomrami.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          if ($tag -ne $code) { Write-Error "태그($tag)와 APP_VERSION($code)이 달라요"; exit 1 }
+
+      - name: 친구 기능 설정 넣기 (저장소 Secrets의 FIREBASE_CONFIG)
+        if: env.FIREBASE_CONFIG != ''
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllText("$PWD/firebase_config.json", $env:FIREBASE_CONFIG)
+
+      - name: exe 만들기
+        run: python build.py
+
+      - name: 릴리스용 이름으로 복사
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath "dist/곰람이.exe" -Destination "$env:GITHUB_WORKSPACE/Gomrami.exe"
+
+      - name: 릴리스에 올리기
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Gomrami.exe
+
+      - name: 실행 기록에도 보관
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gomrami
+          path: Gomrami.exe

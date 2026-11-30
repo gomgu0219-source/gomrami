@@ -1,0 +1,34 @@
+{
+  "rules": {
+    "users": {
+      "$uid": {
+        ".read": "auth != null",
+        ".write": "auth != null && auth.uid === $uid",
+        "image": {
+          ".validate": "newData.isString() && newData.val().length < 300000"
+        },
+        "profile": {
+          "name": {
+            ".validate": "newData.isString() && newData.val().length <= 20"
+          }
+        }
+      }
+    },
+    "codes": {
+      "$code": {
+        ".read": "auth != null",
+        ".write": "auth != null && !data.exists() && newData.val() === auth.uid"
+      }
+    },
+    "inbox": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid",
+        "$msg": {
+          ".write": "auth != null && !data.exists()",
+          ".validate": "newData.child('from').val() === auth.uid && newData.child('type').isString() && newData.child('type').val().matches(/^(friend|unfriend|poke|msg|hello|bye)$/) && (!newData.child('text').exists() || (newData.child('text').isString() && newData.child('text').val().length <= 150))"
+        }
+      }
+    }
+  }
+}

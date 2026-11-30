@@ -1,0 +1,3198 @@
+# -*- coding: utf-8 -*-
+"""
+곰람이 - 작업 표시줄 시계 위에 앉아 정각마다 시간을 알려주는 캐릭터 위젯
+
+- 캐릭터는 시계 위에 고정 (드래그로 좌우 이동), 정각마다 말풍선 + 뻐꾸기 소리
+- 클릭하면 키캡처럼 눌렸다가 '뵤잉' 튕김
+- 캐릭터 이미지 교체 가능 (PNG 투명 배경 / 움직이는 GIF)
+- 친구 코드로 친구 연결: 콕 찌르기 / 친구 캐릭터 같이 띄우기 / 한마디 보내기 / 접속 상태
+- 컴퓨터 시작 시 자동 실행 (Windows / macOS), 중복 실행 방지, 전체 화면일 때 숨김
+"""
+import base64
+import copy
+import datetime
+import hashlib
+import http.client
+import json
+import math
+import os
+import queue
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import wave
+from html import escape as html_escape
+
+from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QObject,
+                            QPointF, QRect, QRectF, Qt, QTimer, QUrl, QVariantAnimation, Signal)
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QMovie,
+                           QPainter, QPainterPath, QPen, QPixmap, QRegion)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton,
+                               QSpinBox, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout,
+                               QMenu, QMessageBox, QToolTip, QWidget)
+
+try:
+    from PySide6.QtMultimedia import QSoundEffect
+except Exception:          # 멀티미디어 모듈이 없으면 예전 방식으로 재생
+    QSoundEffect = None
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer   # mp3 등 wav 가 아닌 소리
+except Exception:
+    QMediaPlayer = QAudioOutput = None
+
+APP_NAME = "곰람이"
+APP_ID = "Gomrami"
+APP_VERSION = "1.0.0"
+UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
+UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
+
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    if sys.platform == "darwin" and ".app/Contents/MacOS" in APP_DIR:
+        # .app 내부에는 쓰지 않고 사용자 폴더에 저장
+        DATA_DIR = os.path.expanduser(f"~/Library/Application Support/{APP_ID}")
+    else:
+        DATA_DIR = APP_DIR
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+    DATA_DIR = APP_DIR
+
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+ASSET_DIR = os.path.join(DATA_DIR, "assets")
+LOG_PATH = os.path.join(DATA_DIR, "gomrami.log")
+LOCK_PATH = os.path.join(DATA_DIR, "gomrami.lock")
+HISTORY_DIR = os.path.join(DATA_DIR, "history")
+MSG_MAX = 150
+BUBBLE_W = 240
+
+SIZES = (("작게", 56), ("보통", 80), ("크게", 110))
+GIF_SHARE_LIMIT = 200_000     # 이 크기 이하 GIF는 친구에게도 움직이는 그대로 보임
+CHIME_COUNTS = (("시각 수만큼", 0), ("1번", 1), ("2번", 2), ("3번", 3), ("5번", 5), ("소리 없이 말풍선만", -1))
+VOLUMES = (("작게", 0.35), ("보통", 0.7), ("크게", 1.0))
+TYPE_BOUNCES = (("끄기", 0.0), ("약하게", 0.08), ("보통", 0.14), ("세게", 0.22))
+SOUND_EXTS = (".wav", ".mp3", ".ogg", ".m4a", ".flac")
+FRIEND_SIZES = (("나와 같게", 0),) + SIZES
+FRIEND_PREF_DEFAULT = {"size": 0, "msg_time": 30, "sound": True, "sound_mode": "friend", "custom_sound": ""}
+SOUND_SHARE_LIMIT = 200_000   # 이 크기 이하 소리만 친구에게 전달됨
+
+DEFAULT_CONFIG = {
+    "name": "",
+    "image": "",                      # 비어 있으면 기본 캐릭터
+    "size": 80,
+    "offsets": {},                    # 드래그로 정한 위치 (작업 표시줄 방향별)
+    "offset_y": 0,                    # 작업 표시줄 선에서 띄울 거리(px). 음수면 살짝 겹침
+    "screen": "",                     # 표시할 모니터 이름 (비우면 주 모니터)
+    "chime_text": "{오전오후} {시}시예요!",
+    "poke_text": "콕!",                # 친구를 찌를 때 친구 화면에 뜨는 문구   # 정각 알림 말투. {오전오후} {시} {24시} 사용 가능
+    "chime_sound": "assets/cuckoo.wav",
+    "click_sound": "assets/boing.wav",     # 내 곰람이를 누를 때
+    "friend_click_sound": "",              # 친구 곰람이를 누를 때 (비우면 내 곰람이와 같은 소리)
+    "chime_count": 0,                 # 정각 알람 횟수. 0 = 시각 수만큼, -1 = 소리 없이 말풍선만
+    "message_sound": "",              # 받은 메시지 기본 알림음 (비우면 클릭 소리)
+    "send_msg_sound": "",             # 내가 보낸 메시지가 친구에게 들리는 소리 (비우면 친구 쪽 기본 소리)
+    "friend_prefs": {},               # 친구별 설정: 크기, 메시지 표시 시간, 알림 소리
+    "volume": 0.7,
+    "type_bounce": 0.14,              # 키보드 칠 때 도잉도잉 세기 (0 = 끔)
+    "autostart": True,
+    "show_online": True,              # 친구에게 접속 중으로 보이기
+    "auto_update": True,              # 켤 때·12시간마다 새 버전 확인
+    "unread": {},                     # 친구 uid -> 안 읽은 메시지 수
+    "emojis": ["😀", "😂", "🥹", "😍", "😭", "😡", "😴", "🤔",
+               "👍", "👏", "🙏", "❤️", "🎉", "🐈‍⬛", "🐕", "🐻"],   # 대화창 이모지 버튼
+    "refresh_token": "",
+    "uid": "",
+    "code": "",
+}
+
+
+# ---------------------------------------------------------------- 공통 유틸
+
+def log(msg):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 200_000:
+            os.remove(LOG_PATH)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+    except Exception:
+        pass
+
+
+def resolve_path(p):
+    if not p:
+        return ""
+    return p if os.path.isabs(p) else os.path.join(DATA_DIR, p)
+
+
+def load_config():
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cfg.update(data)
+    except Exception:
+        pass
+    if not isinstance(cfg.get("offsets"), dict):
+        cfg["offsets"] = {}
+    if cfg.get("size") not in [v for _, v in SIZES]:
+        cfg["size"] = 80
+    if not isinstance(cfg.get("unread"), dict):
+        cfg["unread"] = {}
+    if not isinstance(cfg.get("emojis"), list) or not cfg["emojis"]:
+        cfg["emojis"] = list(DEFAULT_CONFIG["emojis"])
+    if not isinstance(cfg.get("friend_prefs"), dict):
+        cfg["friend_prefs"] = {}
+    if cfg.get("chime_count") not in [v for _, v in CHIME_COUNTS]:
+        cfg["chime_count"] = 0
+    if cfg.get("type_bounce") not in [v for _, v in TYPE_BOUNCES]:
+        cfg["type_bounce"] = 0.14
+    try:
+        cfg["volume"] = min(1.0, max(0.0, float(cfg.get("volume", 0.7))))
+    except (TypeError, ValueError):
+        cfg["volume"] = 0.7
+    cfg.pop("offset_x", None)        # 예전 버전 설정
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_PATH)
+    except Exception as e:
+        log(f"설정 저장 실패: {e}")
+
+
+def _history_path(uid):
+    return os.path.join(HISTORY_DIR, re.sub(r"[^A-Za-z0-9_-]", "_", uid) + ".json")
+
+
+def load_history(uid):
+    try:
+        with open(_history_path(uid), "r", encoding="utf-8") as f:
+            h = json.load(f)
+        return h if isinstance(h, list) else []
+    except Exception:
+        return []
+
+
+def append_history(uid, mine, text):
+    """대화 기록 저장 (친구별 최근 1000개)"""
+    try:
+        h = load_history(uid)
+        h.append({"t": time.time(), "me": bool(mine), "text": text})
+        os.makedirs(HISTORY_DIR, exist_ok=True)
+        tmp = _history_path(uid) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(h[-1000:], f, ensure_ascii=False)
+        os.replace(tmp, _history_path(uid))
+    except Exception as e:
+        log(f"대화 기록 저장 실패: {e}")
+
+
+def load_firebase_config():
+    """firebase_config.json 을 데이터 폴더 → 실행 파일 폴더 → exe 내장 순으로 찾음"""
+    dirs = [DATA_DIR, APP_DIR]
+    if hasattr(sys, "_MEIPASS"):
+        dirs.append(sys._MEIPASS)
+    for d in dirs:
+        p = os.path.join(d, "firebase_config.json")
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    fb = json.load(f)
+            except Exception as e:
+                log(f"firebase_config.json 읽기 실패: {e}")
+                continue
+            key = str(fb.get("apiKey", "")).strip()
+            url = str(fb.get("databaseURL", "")).strip().rstrip("/")
+            if key and url:
+                return {"apiKey": key, "databaseURL": url}
+    return None
+
+
+# ---------------------------------------------------------------- 소리
+
+def bundled_path(name):
+    """exe 안에 들어 있는 기본 파일 (기본 소리, 기본 캐릭터)"""
+    base = getattr(sys, "_MEIPASS", None) or APP_DIR
+    p = os.path.join(base, "default_assets", name)
+    return p if os.path.exists(p) else ""
+
+
+def _write_wav(path, samples, rate=22050):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32000)) for s in samples))
+
+
+def _cuckoo_samples(rate=22050):
+    out = []
+    for freq, dur in ((740, 0.22), (587, 0.34)):
+        n = int(rate * dur)
+        for i in range(n):
+            t = i / rate
+            env = min(1.0, i / (rate * 0.01)) * math.exp(-3.0 * t / dur)
+            s = math.sin(2 * math.pi * freq * t) + 0.25 * math.sin(4 * math.pi * freq * t)
+            out.append(0.45 * env * s)
+        out += [0.0] * int(rate * 0.05)
+    return out
+
+
+def _boing_samples(rate=22050):
+    out, phase = [], 0.0
+    dur = 0.6
+    for i in range(int(rate * dur)):
+        t = i / rate
+        f = 170 + 330 * (1 - math.exp(-9 * t)) + 70 * math.sin(2 * math.pi * 20 * t) * math.exp(-2.5 * t)
+        phase += 2 * math.pi * f / rate
+        env = min(1.0, i / (rate * 0.004)) * math.exp(-4.5 * t)
+        out.append(0.55 * env * math.sin(phase))
+    return out
+
+
+def _old_default_bytes(gen):
+    """예전 버전이 만들던 기본 소리 (바꾸지 않은 사람만 새 기본 소리로 교체하려고 비교)"""
+    import io
+    buf = io.BytesIO()
+    _write_wav(buf, gen())
+    return buf.getvalue()
+
+
+def ensure_default_sounds():
+    os.makedirs(ASSET_DIR, exist_ok=True)
+    for name, gen in (("cuckoo.wav", _cuckoo_samples), ("boing.wav", _boing_samples)):
+        p = os.path.join(ASSET_DIR, name)
+        src = bundled_path(name)
+        try:
+            if not os.path.exists(p):
+                if src:
+                    shutil.copyfile(src, p)
+                else:
+                    _write_wav(p, gen())
+            elif src:
+                with open(p, "rb") as f:
+                    if f.read() == _old_default_bytes(gen):   # 예전 기본 소리 그대로면 새 기본 소리로
+                        shutil.copyfile(src, p)
+        except Exception as e:
+            log(f"기본 소리 준비 실패({name}): {e}")
+
+
+_players = {}      # (경로, 수정 시각) -> (종류, 재생기, 출력)
+
+
+def _play_fallback(p):
+    try:
+        if sys.platform == "win32":
+            import winsound
+            winsound.PlaySound(p, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["afplay", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            for player in ("paplay", "aplay"):
+                if shutil.which(player):
+                    subprocess.Popen([player, p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return
+            QApplication.beep()
+    except Exception as e:
+        log(f"소리 재생 실패: {e}")
+
+
+def _player_for(p):
+    """소리마다 따로 재생기를 둬서 뻐꾸기와 뵤잉이 겹쳐도 서로 끊지 않음"""
+    try:
+        key = (p, os.path.getmtime(p))
+    except OSError:
+        return None
+    pl = _players.get(key)
+    if pl is None:
+        if p.lower().endswith(".wav") and QSoundEffect is not None:
+            e = QSoundEffect()
+            e.setSource(QUrl.fromLocalFile(p))
+            pl = ("fx", e, None)
+        elif QMediaPlayer is not None:
+            player, out = QMediaPlayer(), QAudioOutput()
+            player.setAudioOutput(out)
+            player.setSource(QUrl.fromLocalFile(p))
+            pl = ("mp", player, out)
+        else:
+            pl = ("fallback", None, None)
+        _players[key] = pl
+    return pl
+
+
+def preload_sound(path):
+    p = resolve_path(path)
+    if p and os.path.exists(p):
+        _player_for(p)
+
+
+def sound_duration_ms(path):
+    """소리 길이 (모르면 0)"""
+    p = resolve_path(path)
+    if not p or not os.path.exists(p):
+        return 0
+    if p.lower().endswith(".wav"):
+        try:
+            with wave.open(p) as w:
+                return int(w.getnframes() * 1000 / max(1, w.getframerate()))
+        except Exception:
+            return 0
+    pl = _player_for(p)
+    if pl and pl[0] == "mp":
+        d = pl[1].duration()
+        return int(d) if d > 0 else 2000
+    return 0
+
+
+def play_sound(path, volume=0.7):
+    p = resolve_path(path)
+    if not p or not os.path.exists(p):
+        QApplication.beep()
+        return
+    kind, obj, out = _player_for(p) or ("fallback", None, None)
+    if kind == "fx" and obj.status() != QSoundEffect.Status.Error:
+        obj.setVolume(volume)
+        obj.play()
+    elif kind == "mp" and obj.error() == QMediaPlayer.Error.NoError:
+        out.setVolume(volume)
+        obj.setPosition(0)
+        obj.play()
+    else:
+        _play_fallback(p)
+
+
+def stop_sound(path):
+    p = resolve_path(path)
+    for (pp, _), (kind, obj, _o) in list(_players.items()):
+        if pp == p and obj is not None:
+            obj.stop()
+    if sys.platform == "win32":
+        try:
+            import winsound
+            winsound.PlaySound(None, 0)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 자동 실행
+
+def autostart_command():
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    exe = sys.executable
+    if sys.platform == "win32":
+        cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(cand):
+            exe = cand
+    return [exe, os.path.abspath(__file__)]
+
+
+def autostart_id():
+    """폴더마다 다른 이름으로 등록 → 곰람이를 여러 폴더에 두면 모두 자동 실행됨"""
+    folder = os.path.normcase(os.path.abspath(APP_DIR))
+    return f"{APP_ID}_{hashlib.md5(folder.encode('utf-8')).hexdigest()[:8]}"
+
+
+def set_autostart(enable):
+    try:
+        if sys.platform == "win32":
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                 r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                                 winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE)
+            try:
+                cmd = " ".join(f'"{c}"' for c in autostart_command())
+                # 예전 버전이 하나의 이름으로 등록해 둔 것이 이 곰람이를 가리키면 정리
+                try:
+                    old, _ = winreg.QueryValueEx(key, APP_ID)
+                    if os.path.normcase(old) == os.path.normcase(cmd):
+                        winreg.DeleteValue(key, APP_ID)
+                except FileNotFoundError:
+                    pass
+                if enable:
+                    winreg.SetValueEx(key, autostart_id(), 0, winreg.REG_SZ, cmd)
+                else:
+                    try:
+                        winreg.DeleteValue(key, autostart_id())
+                    except FileNotFoundError:
+                        pass
+            finally:
+                winreg.CloseKey(key)
+            return True
+        if sys.platform == "darwin":
+            import plistlib
+            label = f"com.{autostart_id().lower()}.widget"
+            path = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
+            old = os.path.expanduser(f"~/Library/LaunchAgents/com.{APP_ID.lower()}.widget.plist")
+            try:
+                if os.path.exists(old):
+                    with open(old, "rb") as f:
+                        if plistlib.load(f).get("ProgramArguments") == autostart_command():
+                            os.remove(old)
+            except Exception:
+                pass
+            if enable:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    plistlib.dump({
+                        "Label": label,
+                        "ProgramArguments": autostart_command(),
+                        "RunAtLoad": True,
+                        "WorkingDirectory": APP_DIR,
+                    }, f)
+            elif os.path.exists(path):
+                os.remove(path)
+            return True
+    except Exception as e:
+        log(f"자동 실행 설정 실패: {e}")
+    return False
+
+
+def mac_hide_dock_icon():
+    """macOS: 독(Dock)에 아이콘이 뜨지 않게 함"""
+    try:
+        import ctypes
+        import ctypes.util
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        get = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(addr)
+        setp = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(addr)
+        app = get(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        setp(app, objc.sel_registerName(b"setActivationPolicy:"), 1)  # Accessory
+    except Exception as e:
+        log(f"독 아이콘 숨기기 실패: {e}")
+
+
+# ---------------------------------------------------------------- Windows 작업 표시줄 / 전체 화면 감지
+
+class Win32:
+    """Windows 전용 기능. 다른 OS나 실패 시에는 None/False 를 돌려줌."""
+    ok = False
+
+    @classmethod
+    def init(cls):
+        if sys.platform != "win32" or cls.ok:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            cls.ct, cls.wt = ctypes, wintypes
+            u, s = ctypes.windll.user32, ctypes.windll.shell32
+
+            class APPBARDATA(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND),
+                            ("uCallbackMessage", wintypes.UINT), ("uEdge", wintypes.UINT),
+                            ("rc", wintypes.RECT), ("lParam", wintypes.LPARAM)]
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+            cls.APPBARDATA, cls.MONITORINFO = APPBARDATA, MONITORINFO
+            u.FindWindowW.restype = wintypes.HWND
+            u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            u.FindWindowExW.restype = wintypes.HWND
+            u.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+            u.GetWindowRect.restype = wintypes.BOOL
+            u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            u.GetForegroundWindow.restype = wintypes.HWND
+            u.GetForegroundWindow.argtypes = []
+            u.GetClassNameW.restype = ctypes.c_int
+            u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u.IsWindowVisible.restype = wintypes.BOOL
+            u.IsWindowVisible.argtypes = [wintypes.HWND]
+            u.MonitorFromWindow.restype = wintypes.HMONITOR
+            u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            u.GetMonitorInfoW.restype = wintypes.BOOL
+            u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+            s.SHAppBarMessage.restype = ctypes.c_size_t
+            s.SHAppBarMessage.argtypes = [wintypes.DWORD, ctypes.POINTER(APPBARDATA)]
+            cls.user32, cls.shell32 = u, s
+            cls.ok = True
+        except Exception as e:
+            log(f"Windows 기능 초기화 실패: {e}")
+
+    @classmethod
+    def _rect(cls, hwnd):
+        rc = cls.wt.RECT()
+        if hwnd and cls.user32.GetWindowRect(hwnd, cls.ct.byref(rc)):
+            return (rc.left, rc.top, rc.right, rc.bottom)
+        return None
+
+    @classmethod
+    def taskbar(cls):
+        """주 모니터 작업 표시줄: 방향, 실제 위치(자동 숨김으로 내려가 있으면 그 위치), 전체 크기"""
+        if not cls.ok:
+            return None
+        try:
+            abd = cls.APPBARDATA()
+            abd.cbSize = cls.ct.sizeof(cls.APPBARDATA)
+            if not cls.shell32.SHAppBarMessage(5, cls.ct.byref(abd)):      # ABM_GETTASKBARPOS
+                return None
+            edge = {0: "left", 1: "top", 2: "right", 3: "bottom"}.get(abd.uEdge, "bottom")
+            full = (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom)
+            autohide = bool(cls.shell32.SHAppBarMessage(4, cls.ct.byref(abd)) & 1)   # ABM_GETSTATE
+            rect = cls._rect(cls.user32.FindWindowW("Shell_TrayWnd", None)) or full
+            return {"edge": edge, "full": full, "rect": rect, "autohide": autohide}
+        except Exception:
+            return None
+
+    @classmethod
+    def clock_center_x(cls):
+        """Windows 10 시계 가운데 x (물리 픽셀). Windows 11 은 찾을 수 없어서 None"""
+        if not cls.ok:
+            return None
+        try:
+            tray = cls.user32.FindWindowW("Shell_TrayWnd", None)
+            notify = cls.user32.FindWindowExW(tray, None, "TrayNotifyWnd", None) if tray else None
+            clock = cls.user32.FindWindowExW(notify, None, "TrayClockWClass", None) if notify else None
+            if clock and cls.user32.IsWindowVisible(clock):
+                r = cls._rect(clock)
+                if r and r[2] > r[0]:
+                    return (r[0] + r[2]) / 2
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def is_fullscreen(cls, own_hwnd):
+        """곰람이가 있는 모니터를 전체 화면 프로그램(영상, 게임 등)이 덮고 있는지"""
+        if not cls.ok:
+            return False
+        try:
+            u = cls.user32
+            fg = u.GetForegroundWindow()
+            if not fg or fg == own_hwnd:
+                return False
+            buf = cls.ct.create_unicode_buffer(256)
+            u.GetClassNameW(fg, buf, 256)
+            if buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                             "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"):
+                return False
+            mon = u.MonitorFromWindow(fg, 2)
+            if mon != u.MonitorFromWindow(own_hwnd, 2):
+                return False
+            mi = cls.MONITORINFO()
+            mi.cbSize = cls.ct.sizeof(cls.MONITORINFO)
+            r = cls._rect(fg)
+            if not r or not u.GetMonitorInfoW(mon, cls.ct.byref(mi)):
+                return False
+            m = mi.rcMonitor
+            return r[0] <= m.left and r[1] <= m.top and r[2] >= m.right and r[3] >= m.bottom
+        except Exception:
+            return False
+
+
+# ---------------------------------------------------------------- 친구 서버 (Firebase REST)
+
+class HttpError(Exception):
+    def __init__(self, code, body):
+        super().__init__(f"HTTP {code} {body[:300]}")
+        self.code = code
+        self.body = body
+
+
+def describe_error(e):
+    return str(e) if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
+
+
+class Http:
+    """호스트별 연결을 재사용(keep-alive)해서 트래픽을 줄임. 한 스레드에서만 사용."""
+
+    def __init__(self, timeout=15):
+        self.timeout = timeout
+        self.conns = {}
+
+    def _conn(self, scheme, host):
+        key = (scheme, host)
+        c = self.conns.get(key)
+        if c is None:
+            cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            c = cls(host, timeout=self.timeout)
+            self.conns[key] = c
+        return c
+
+    def request(self, method, url, body=None, headers=None, redirects=2):
+        u = urllib.parse.urlsplit(url)
+        path = u.path + ("?" + u.query if u.query else "")
+        for attempt in (1, 2):
+            c = self._conn(u.scheme, u.netloc)
+            try:
+                c.request(method, path, body=body, headers=headers or {})
+                r = c.getresponse()
+                data = r.read()
+                break
+            except (http.client.HTTPException, OSError):
+                c.close()
+                self.conns.pop((u.scheme, u.netloc), None)
+                if attempt == 2:
+                    raise
+        if r.status in (301, 302, 307, 308) and redirects and r.getheader("Location"):
+            return self.request(method, urllib.parse.urljoin(url, r.getheader("Location")),
+                                body, headers, redirects - 1)
+        txt = data.decode("utf-8", "replace")
+        if r.status >= 400:
+            raise HttpError(r.status, txt)
+        return txt
+
+
+class FirebaseNet:
+    """Firebase 익명 로그인 + Realtime Database REST.
+    - 일반 요청은 작업 스레드 하나에서 처리 (연결 재사용)
+    - 받은 편지함(콕/메시지/친구 신청)은 실시간 스트림 연결 하나로 받음 → 반복 요청 없음
+    결과는 on_event(name, *args) 로 전달 (백그라운드 스레드에서 호출됨)."""
+
+    AUTH_SIGNUP = "https://identitytoolkit.googleapis.com/v1/accounts:signUp"
+    AUTH_REFRESH = "https://securetoken.googleapis.com/v1/token"
+    ONLINE_MS = 150_000
+    CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+    def __init__(self, api_key, db_url, refresh_token, on_event):
+        self.api_key = api_key
+        self.db_url = db_url.rstrip("/")
+        self.refresh_token = refresh_token or ""
+        self.on_event = on_event
+        self.id_token = ""
+        self.token_exp = 0.0
+        self.uid = ""
+        self.code = ""
+        self.ready = False
+        self.offset_ms = 0.0
+        self.img_cache = {}          # uid -> (ver, b64)
+        self.sound_cache = {}        # uid -> (ver, {kind: path})
+        self.friend_uids = []
+        self.visible = True          # 친구에게 접속 중으로 보이기
+        self._seen = []              # 이미 처리한 메시지 키 (중복 방지)
+        self._seen_set = set()
+        self._start_args = None
+        self._last_start_try = 0.0
+        self.http = Http()           # 작업 스레드 전용
+        self.auth_http = Http()      # 로그인 갱신 전용 (token_lock 안에서만)
+        self.token_lock = threading.Lock()
+        self.q = queue.Queue()
+        self.pending = set()
+        self.rerun = set()
+        self.lock = threading.Lock()
+        threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._stream_loop, daemon=True).start()
+
+    # ---- 작업 큐
+    def submit(self, fn, *args, key=None):
+        with self.lock:
+            if key and key in self.pending:
+                self.rerun.add(key)      # 진행 중이면 끝난 뒤 한 번 더
+                return
+            if key:
+                self.pending.add(key)
+        self.q.put((key, fn, args))
+
+    def _loop(self):
+        while True:
+            key, fn, args = self.q.get()
+            try:
+                fn(*args)
+            except Exception as e:
+                self.on_event("error", fn.__name__.lstrip("_"), describe_error(e))
+            finally:
+                if key:
+                    with self.lock:
+                        again = key in self.rerun
+                        self.rerun.discard(key)
+                        if not again:
+                            self.pending.discard(key)
+                    if again:
+                        self.q.put((key, fn, args))
+
+    # ---- HTTP
+    @staticmethod
+    def _call(h, method, url, data=None, form=False):
+        headers, body = {}, None
+        if data is not None:
+            if form:
+                body = urllib.parse.urlencode(data).encode()
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            else:
+                body = json.dumps(data).encode()
+                headers["Content-Type"] = "application/json"
+        txt = h.request(method, url, body, headers)
+        return json.loads(txt) if txt else None
+
+    def _ensure_token(self):
+        with self.token_lock:
+            if self.id_token and time.time() < self.token_exp - 300:
+                return
+            if self.refresh_token:
+                try:
+                    r = self._call(self.auth_http, "POST", f"{self.AUTH_REFRESH}?key={self.api_key}",
+                                   {"grant_type": "refresh_token", "refresh_token": self.refresh_token}, form=True)
+                    self.id_token = r["id_token"]
+                    self.refresh_token = r["refresh_token"]
+                    self.uid = r["user_id"]
+                    self.token_exp = time.time() + int(r.get("expires_in", 3600))
+                    self.on_event("auth", self.uid, self.refresh_token)
+                    return
+                except HttpError as e:
+                    if e.code != 400:
+                        raise
+                    log(f"저장된 로그인 정보가 만료되어 새로 만듭니다: {describe_error(e)}")
+            r = self._call(self.auth_http, "POST", f"{self.AUTH_SIGNUP}?key={self.api_key}",
+                           {"returnSecureToken": True})
+            self.id_token = r["idToken"]
+            self.refresh_token = r["refreshToken"]
+            self.uid = r["localId"]
+            self.token_exp = time.time() + int(r.get("expiresIn", 3600))
+            self.on_event("auth", self.uid, self.refresh_token)
+
+    def _db_url(self, path):
+        return f"{self.db_url}/{path}.json?auth={urllib.parse.quote(self.id_token)}"
+
+    def _db(self, method, path, data=None, h=None):
+        self._ensure_token()
+        return self._call(h or self.http, method, self._db_url(path), data)
+
+    def _now_server_ms(self):
+        return time.time() * 1000 + self.offset_ms
+
+    def _update_offset(self, server_ms):
+        if isinstance(server_ms, (int, float)) and server_ms > 0:
+            self.offset_ms = server_ms - time.time() * 1000
+
+    # ---- 받은 편지함 실시간 스트림
+    def _stream_loop(self):
+        backoff = 2
+        while True:
+            if not self.ready:
+                time.sleep(2)
+                continue
+            conn = None
+            try:
+                self._ensure_token()
+                url = self._db_url(f"inbox/{self.uid}")
+                for _ in range(3):          # 리다이렉트 대응
+                    u = urllib.parse.urlsplit(url)
+                    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+                    conn = cls(u.netloc, timeout=45)   # 서버가 30초마다 keep-alive 를 보냄
+                    conn.request("GET", f"{u.path}?{u.query}", headers={"Accept": "text/event-stream"})
+                    resp = conn.getresponse()
+                    if resp.status in (301, 302, 307, 308) and resp.getheader("Location"):
+                        url = urllib.parse.urljoin(url, resp.getheader("Location"))
+                        conn.close()
+                        continue
+                    break
+                if resp.status != 200:
+                    raise HttpError(resp.status, resp.read().decode("utf-8", "replace"))
+                backoff = 2
+                event = None
+                for raw in iter(resp.readline, b""):
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        if event in ("put", "patch"):
+                            try:
+                                d = json.loads(line[5:].strip())
+                            except ValueError:
+                                d = None
+                            if isinstance(d, dict):
+                                self._stream_data(d.get("path") or "/", d.get("data"))
+                        elif event in ("auth_revoked", "cancel"):
+                            break               # 로그인 만료 → 새 토큰으로 다시 연결
+            except Exception as e:
+                log(f"실시간 연결 끊김: {describe_error(e)}")
+            finally:
+                if conn:
+                    conn.close()
+            time.sleep(backoff)
+            backoff = min(10, backoff * 2)
+
+    def _stream_data(self, path, data):
+        """스트림으로 온 메시지를 서버에 다시 묻지 않고 바로 처리 (지연 줄이기)"""
+        parts = [x for x in path.split("/") if x]
+        if not parts:
+            msgs = {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+        elif len(parts) == 1 and isinstance(data, dict):
+            msgs = {parts[0]: data}
+        else:
+            msgs = {}
+            if data is not None:
+                self.submit(self._poll_inbox, key="inbox")
+        if msgs:
+            self._deliver(msgs)
+
+    def _deliver(self, d):
+        """처음 보는 메시지만 전달하고, 서버에서는 지움"""
+        new = {}
+        with self.lock:
+            for k in sorted(d):
+                if k in self._seen_set:
+                    continue
+                self._seen_set.add(k)
+                self._seen.append(k)
+                new[k] = d[k]
+            while len(self._seen) > 1000:
+                self._seen_set.discard(self._seen.pop(0))
+        if d:
+            self.submit(self._delete_inbox, list(d))
+        msgs = [v for v in new.values() if isinstance(v, dict) and isinstance(v.get("from"), str)]
+        if msgs:
+            self.on_event("inbox", msgs)
+
+    def _delete_inbox(self, keys):
+        self._db("PATCH", f"inbox/{self.uid}", {k: None for k in keys})
+
+    # ---- 공개 API (메인 스레드에서 호출)
+    def start(self, name, code, img_b64, img_ver, sounds=None, sound_ver=""):
+        self._start_args = [name, code, img_b64, img_ver, sounds or {}, sound_ver]
+        self.submit(self._start, key="start")
+
+    def tick_inbox(self):
+        """연결 실패 시 재시도 + 스트림이 놓친 것 대비용 (1분 간격)"""
+        if not self.ready:
+            if self._start_args and time.time() - self._last_start_try > 20:
+                self.submit(self._start, key="start")
+            return
+        self.submit(self._poll_inbox, key="inbox")
+
+    def tick_friends(self):
+        if self.ready:
+            self.submit(self._refresh_friends, key="friends")
+
+    def heartbeat(self):
+        if self.ready:
+            self.submit(self._heartbeat, key="heartbeat")
+
+    def set_name(self, name):
+        if self._start_args:
+            self._start_args[0] = name
+        if self.ready:
+            self.submit(self._db, "PUT", f"users/{self.uid}/profile/name", name)
+
+    def set_sounds(self, sounds, sound_ver):
+        if self._start_args:
+            self._start_args[4:6] = [sounds, sound_ver]
+        if self.ready:
+            self.submit(self._upload_sounds, sounds, sound_ver)
+
+    def set_image(self, img_b64, img_ver):
+        if self._start_args:
+            self._start_args[2:4] = [img_b64, img_ver]
+        if self.ready:
+            self.submit(self._upload_image, img_b64, img_ver)
+
+    def add_friend(self, code):
+        self.submit(self._add_friend, code)
+
+    def accept_friend(self, fuid):
+        self.submit(self._accept_friend, fuid)
+
+    def remove_friend(self, fuid, notify=True):
+        self.submit(self._remove_friend, fuid, notify)
+
+    def poke(self, fuid, text=None):
+        self.submit(self._send, fuid, "poke", (text or "")[:20] or None)
+
+    def message(self, fuid, text):
+        self.submit(self._send, fuid, "msg", text[:MSG_MAX])
+
+    def set_visible(self, visible):
+        """친구에게 접속 중으로 보일지 (끄면 항상 오프라인으로 보임)"""
+        changed = self.visible != visible
+        self.visible = visible
+        if self.ready and changed:
+            self.submit(self._heartbeat)
+            self.submit(self._announce, "hello" if visible else "bye")
+
+    def _announce(self, typ):
+        for fuid in list(self.friend_uids):
+            try:
+                self._send(fuid, typ, None)
+            except Exception as e:
+                log(f"접속 알림 실패: {describe_error(e)}")
+
+    def go_offline(self, timeout=4.0):
+        """종료 시 친구들에게 바로 '나감'을 알리고 오프라인으로 표시 (최대 timeout초 대기)"""
+        if not self.ready:
+            return
+
+        def work():
+            h = Http(timeout=3)
+            try:
+                self._db("PUT", f"users/{self.uid}/profile/last_seen", 0, h=h)
+                if self.visible:
+                    for fuid in list(self.friend_uids):
+                        self._send(fuid, "bye", None, h=h)
+            except Exception as e:
+                log(f"오프라인 표시 실패: {describe_error(e)}")
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(timeout)
+
+    # ---- 작업 (작업 스레드)
+    def _start(self):
+        self._last_start_try = time.time()
+        name, code, img_b64, img_ver, sounds, sound_ver = self._start_args
+        self._ensure_token()
+        if not code or self._db("GET", f"codes/{code}") != self.uid:
+            code = self._claim_code()
+        if img_b64:
+            self._db("PUT", f"users/{self.uid}/image", img_b64)
+        else:
+            self._db("DELETE", f"users/{self.uid}/image")
+        if sounds:
+            self._db("PUT", f"users/{self.uid}/sounds", sounds)
+        else:
+            self._db("DELETE", f"users/{self.uid}/sounds")
+        r = self._db("PATCH", f"users/{self.uid}/profile",
+                     {"name": name, "code": code, "image_ver": img_ver, "sound_ver": sound_ver,
+                      "last_seen": {".sv": "timestamp"} if self.visible else 0})
+        if isinstance(r, dict) and self.visible:
+            self._update_offset(r.get("last_seen"))
+        self.code = code
+        self.ready = True
+        self.on_event("ready", self.uid, code)
+        self._refresh_friends()
+        self._poll_inbox()
+        if self.visible:
+            self._announce("hello")              # 친구들에게 '켜짐'을 바로 알림
+        else:
+            self._heartbeat()
+
+    def _claim_code(self):
+        for _ in range(10):
+            c = "".join(random.choice(self.CODE_CHARS) for _ in range(6))
+            try:
+                self._db("PUT", f"codes/{c}", self.uid)
+                return c
+            except HttpError as e:
+                if e.code in (401, 403):      # 이미 누가 쓰는 코드
+                    continue
+                raise
+        raise RuntimeError("친구 코드 생성 실패")
+
+    def _upload_image(self, img_b64, img_ver):
+        self._upload_image_only(img_b64, img_ver)
+        if self.visible:
+            self._announce("hello")        # 친구들이 바로 새 그림을 받아 가도록
+
+    def _upload_image_only(self, img_b64, img_ver):
+        if img_b64:
+            self._db("PUT", f"users/{self.uid}/image", img_b64)
+        else:
+            self._db("DELETE", f"users/{self.uid}/image")
+        self._db("PUT", f"users/{self.uid}/profile/image_ver", img_ver)
+
+    def _upload_sounds(self, sounds, sound_ver):
+        if sounds:
+            self._db("PUT", f"users/{self.uid}/sounds", sounds)
+        else:
+            self._db("DELETE", f"users/{self.uid}/sounds")
+        self._db("PUT", f"users/{self.uid}/profile/sound_ver", sound_ver)
+        if self.visible:
+            self._announce("hello")        # 친구들이 바로 새 소리를 받아 가도록
+
+    def _friend_sounds(self, fuid, sver):
+        """친구가 정한 콕·메시지 소리를 받아서 파일로 저장 (바뀌었을 때만)"""
+        if not sver:
+            return {}
+        cached = self.sound_cache.get(fuid)
+        if cached and cached[0] == sver:
+            return cached[1]
+        data = self._db("GET", f"users/{fuid}/sounds") or {}
+        paths = {}
+        folder = os.path.join(ASSET_DIR, "friends")
+        os.makedirs(folder, exist_ok=True)
+        for kind in ("poke", "msg"):
+            v = data.get(kind) if isinstance(data, dict) else None
+            if not isinstance(v, dict):
+                continue
+            ext = str(v.get("ext") or "").lower()
+            if ext not in SOUND_EXTS or not isinstance(v.get("b64"), str):
+                continue
+            try:
+                raw = base64.b64decode(v["b64"])
+            except Exception:
+                continue
+            name = f"{fuid[:12]}_{kind}_{sver[:8]}{ext}"
+            path = os.path.join(folder, name)
+            if not os.path.exists(path):
+                with open(path, "wb") as f:
+                    f.write(raw)
+            for old in os.listdir(folder):          # 예전 버전 정리 (재생 중이면 다음에)
+                if old.startswith(f"{fuid[:12]}_{kind}_") and old != name:
+                    try:
+                        os.remove(os.path.join(folder, old))
+                    except OSError:
+                        pass
+            paths[kind] = path
+        self.sound_cache[fuid] = (sver, paths)
+        return paths
+
+    def _heartbeat(self):
+        if self.visible:
+            r = self._db("PUT", f"users/{self.uid}/profile/last_seen", {".sv": "timestamp"})
+        else:
+            self._db("PUT", f"users/{self.uid}/profile/last_seen", 0)
+            r = self._db("PUT", f"users/{self.uid}/clock", {".sv": "timestamp"})   # 서버 시간만 확인
+        self._update_offset(r)
+
+    def _refresh_friends(self):
+        fr = self._db("GET", f"users/{self.uid}/friends") or {}
+        self.friend_uids = list(fr) if isinstance(fr, dict) else []
+        now = self._now_server_ms()
+        result = {}
+        for fuid in self.friend_uids:
+            prof = self._db("GET", f"users/{fuid}/profile") or {}
+            ver = str(prof.get("image_ver") or "")
+            if ver:
+                cached = self.img_cache.get(fuid)
+                if not cached or cached[0] != ver:
+                    b64 = self._db("GET", f"users/{fuid}/image") or ""
+                    self.img_cache[fuid] = (ver, b64 if isinstance(b64, str) else "")
+                b64 = self.img_cache[fuid][1]
+            else:
+                b64 = ""
+            try:
+                fsounds = self._friend_sounds(fuid, str(prof.get("sound_ver") or ""))
+            except Exception as e:
+                log(f"친구 소리 받기 실패: {describe_error(e)}")
+                fsounds = {}
+            last = prof.get("last_seen") or 0
+            result[fuid] = {
+                "sounds": fsounds,
+                "name": str(prof.get("name") or "?")[:20],
+                "online": isinstance(last, (int, float)) and now - last < self.ONLINE_MS,
+                "image_ver": ver,
+                "image_b64": b64,
+            }
+        self.on_event("friends", result)
+
+    def _poll_inbox(self):
+        d = self._db("GET", f"inbox/{self.uid}")
+        if isinstance(d, dict) and d:
+            self._deliver(d)
+
+    def _add_friend(self, code):
+        code = code.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{4,10}", code):
+            self.on_event("add_result", False, "코드 형식이 올바르지 않아요")
+            return
+        if not self.ready:
+            self.on_event("add_result", False, "아직 서버에 연결 중이에요")
+            return
+        fuid = self._db("GET", f"codes/{code}")
+        if not fuid:
+            self.on_event("add_result", False, "없는 코드예요")
+            return
+        if fuid == self.uid:
+            self.on_event("add_result", False, "내 코드예요")
+            return
+        self._db("PUT", f"users/{self.uid}/friends/{fuid}", True)
+        self._send(fuid, "friend", None)
+        self.on_event("add_result", True, "")
+        self._refresh_friends()
+
+    def _accept_friend(self, fuid):
+        self._db("PUT", f"users/{self.uid}/friends/{fuid}", True)
+        self._refresh_friends()
+
+    def _remove_friend(self, fuid, notify):
+        self._db("DELETE", f"users/{self.uid}/friends/{fuid}")
+        if notify:
+            self._send(fuid, "unfriend", None)
+        self._refresh_friends()
+
+    def _send(self, fuid, typ, text, h=None):
+        data = {"from": self.uid, "type": typ, "ts": {".sv": "timestamp"}}
+        if text:
+            data["text"] = text
+        self._db("POST", f"inbox/{fuid}", data, h=h)
+
+
+# ---------------------------------------------------------------- 자동 업데이트 (GitHub 릴리스)
+
+def _ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4]) or (0,)
+
+
+class Updater(QObject):
+    """GitHub 최신 릴리스를 확인해서 새 버전이 있으면 알려주고, 받아서 스스로 교체.
+    UPDATE_REPO 가 비어 있으면 아무것도 하지 않음."""
+    found = Signal(str, str, str, str)      # 버전, exe 주소, 설명, 릴리스 페이지
+    none = Signal(str)                      # 확인했지만 새 버전 없음 / 실패 (수동 확인일 때만)
+    downloaded = Signal(str)                # 받은 파일 경로
+    failed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.busy = False
+
+    @staticmethod
+    def enabled():
+        return bool(UPDATE_REPO)
+
+    def _get(self, url, timeout=20):
+        req = urllib.request.Request(url, headers={"User-Agent": f"{APP_ID}/{APP_VERSION}",
+                                                   "Accept": "application/vnd.github+json"})
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def check(self, manual=False):
+        if not self.enabled() or self.busy:
+            if manual and not self.enabled():
+                self.none.emit("업데이트 주소가 아직 설정되지 않았어요.")
+            return
+        self.busy = True
+
+        def work():
+            try:
+                with self._get(f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest") as r:
+                    rel = json.loads(r.read().decode("utf-8"))
+                ver = str(rel.get("tag_name") or "").lstrip("vV")
+                asset = next((a for a in rel.get("assets", []) if a.get("name") == UPDATE_ASSET), None)
+                if ver and asset and _ver_tuple(ver) > _ver_tuple(APP_VERSION):
+                    self.found.emit(ver, asset["browser_download_url"], str(rel.get("body") or "")[:400],
+                                    str(rel.get("html_url") or ""))
+                elif manual:
+                    self.none.emit(f"지금이 최신 버전이에요. ({APP_VERSION})")
+            except Exception as e:
+                log(f"업데이트 확인 실패: {e}")
+                if manual:
+                    self.none.emit("업데이트를 확인하지 못했어요. 인터넷 연결을 확인해 주세요.")
+            finally:
+                self.busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def download(self, url):
+        def work():
+            try:
+                dest = os.path.join(APP_DIR, f".{APP_ID}_update.exe")
+                tmp = dest + ".part"
+                with self._get(url, timeout=60) as r, open(tmp, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                if os.path.getsize(tmp) < 1_000_000:
+                    raise RuntimeError("받은 파일이 너무 작아요")
+                os.replace(tmp, dest)
+                self.downloaded.emit(dest)
+            except Exception as e:
+                log(f"업데이트 받기 실패: {e}")
+                self.failed.emit(str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def can_replace_self():
+        return sys.platform == "win32" and getattr(sys, "frozen", False)
+
+    @staticmethod
+    def replace_and_restart(new_path):
+        """곰람이가 꺼진 뒤 새 exe로 바꾸고 다시 켜는 작업을 PowerShell에 맡김"""
+        cur = sys.executable
+        q = lambda p: p.replace("'", "''")
+        script = (f"$cur = '{q(cur)}'; $new = '{q(new_path)}';"
+                  "Start-Sleep -Seconds 2;"
+                  "for ($i = 0; $i -lt 30; $i++) {"
+                  " try { Move-Item -LiteralPath $new -Destination $cur -Force -ErrorAction Stop; break }"
+                  " catch { Start-Sleep -Seconds 1 } };"
+                  "Start-Process -FilePath $cur")
+        enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        flags = 0x08000000 | 0x00000008            # CREATE_NO_WINDOW | DETACHED_PROCESS
+        subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                          "-EncodedCommand", enc], creationflags=flags, close_fds=True)
+
+
+# ---------------------------------------------------------------- 위치 계산
+
+def compute_placement(plat, g, ag, tb=None, dpr=1.0):
+    """캐릭터가 앉을 선을 계산.
+    g, ag : (x, y, w, h) 모니터 전체 / 작업 영역 (논리 픽셀)
+    tb    : Win32.taskbar() 결과 (물리 픽셀) 또는 None
+    반환  : (mode, line, ref, ltr)
+      mode = bottom(작업 표시줄 위에 앉음) / top(위쪽 선에 거꾸로 매달림) / left / right(세로 작업 표시줄 옆 화면 바닥에 앉음)
+      line = 앉는(매달리는) 선의 y,  ref = 가로 위치 기준선의 x,  ltr = 기준선이 왼쪽이면 True"""
+    gx, gy, gw, gh = g
+    ax, ay, aw, ah = ag
+    gr, gb, ar, ab = gx + gw, gy + gh, ax + aw, ay + ah
+    if plat == "darwin":                       # 맥: 메뉴 막대 시계 아래에 매달림
+        return "top", ay, gr, False
+    if tb:
+        r = [v / dpr for v in tb["rect"]]       # 실제 위치 (자동 숨김이면 내려간 위치)
+        f = [v / dpr for v in tb["full"]]       # 펼쳐졌을 때 위치
+        e = tb["edge"]
+        if e == "bottom":
+            return "bottom", min(gb, r[1]), gr, False
+        if e == "top":
+            return "top", max(gy, r[3]), gr, False
+        if e == "left":
+            return "left", gb, max(ax, f[2]), True
+        if e == "right":
+            return "right", gb, min(ar, f[0]), False
+    gaps = {"bottom": gb - ab, "top": ay - gy, "left": ax - gx, "right": gr - ar}
+    e = max(gaps, key=gaps.get)
+    if gaps[e] <= 0:
+        e = "bottom"
+    if e == "bottom":
+        return "bottom", ab, gr, False
+    if e == "top":
+        return "top", ay, gr, False
+    if e == "left":
+        return "left", ab, ax, True
+    return "right", ab, ar, False
+
+
+# ---------------------------------------------------------------- 그림
+
+def make_default_pixmap():
+    """기본 캐릭터: exe 안의 default_assets/character.png (없으면 그려서 만듦)"""
+    p = bundled_path("character.png")
+    if p:
+        pm = QPixmap(p)
+        if not pm.isNull():
+            return pm
+    return draw_fallback_pixmap()
+
+
+def draw_fallback_pixmap(px=256):
+    """기본 그림 파일이 없을 때: 작업 표시줄 위로 빼꼼 나온 동글이"""
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    s = px / 100.0
+    black = QColor("#111111")
+    line = QPen(black, 5.5 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+
+    # 머리
+    p.setPen(line)
+    p.setBrush(QColor("white"))
+    p.drawEllipse(QRectF(16 * s, 4 * s, 68 * s, 82 * s))
+
+    # 눈
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#7a7a7a"))
+    p.drawEllipse(QPointF(40 * s, 45 * s), 3.6 * s, 3.6 * s)
+    p.drawEllipse(QPointF(62 * s, 45 * s), 3.6 * s, 3.6 * s)
+
+    # 입
+    p.setPen(line)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    mouth = QPainterPath()
+    mouth.moveTo(28 * s, 52 * s)
+    mouth.quadTo(52 * s, 82 * s, 76 * s, 52 * s)
+    p.drawPath(mouth)
+
+    # 손 (윗부분만 둥글게, 아래는 작업 표시줄 윗선에 걸침)
+    p.setBrush(QColor("white"))
+    for x in (6, 68):
+        hand = QPainterPath()
+        hand.moveTo(x * s, 96 * s)
+        hand.cubicTo((x - 2) * s, 70 * s, (x + 28) * s, 70 * s, (x + 26) * s, 96 * s)
+        p.drawPath(hand)
+    p.end()
+    return pm
+
+
+def pixmap_to_b64(pm, max_side=128):
+    small = pm.scaled(max_side, max_side, Qt.AspectRatioMode.KeepAspectRatio,
+                      Qt.TransformationMode.SmoothTransformation)
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    small.save(buf, "PNG")
+    data = bytes(buf.data())
+    buf.close()
+    return base64.b64encode(data).decode("ascii")
+
+
+def is_animated_gif(data):
+    if not data or not data.startswith(b"GIF8"):
+        return False
+    buf = QBuffer()
+    buf.setData(QByteArray(data))
+    buf.open(QIODevice.OpenModeFlag.ReadOnly)
+    m = QMovie(buf)
+    ok = m.isValid() and m.frameCount() != 1     # frameCount 가 0(모름)이어도 움직이는 것으로 취급
+    buf.close()
+    return ok
+
+
+TEXT_FLAGS = Qt.TextFlag.TextWordWrap.value | Qt.AlignmentFlag.AlignHCenter.value
+
+
+class Sprite(QObject):
+    """화면에 그려지는 캐릭터 하나 (나 또는 친구)"""
+
+    def __init__(self, widget, pixmap, size, uid=None, name=""):
+        super().__init__(widget)
+        self.w = widget
+        self.uid = uid
+        self.name = name
+        self.online = True
+        self.image_ver = None
+        self.size = size
+        self.base = pixmap
+        self.scaled = pixmap
+        self.movie = None
+        self._mbuf = None
+        self.squash = 0.0
+        self.slot = QRectF()
+        self.bubble_text = None
+        self.bubble_path = None
+        self.bubble_text_rect = QRectF()
+        self.bubble_rect = QRectF()
+        self.bubble_queue = []
+        self.bubble_timer = QTimer(self)
+        self.bubble_timer.setSingleShot(True)
+        self.bubble_timer.timeout.connect(self.clear_bubble)
+        self.anim = QVariantAnimation(self)
+        self.anim.valueChanged.connect(self._on_anim)
+        self._rescale()
+
+    def _on_anim(self, v):
+        self.squash = float(v)
+        self.w.update()
+
+    # 이미지
+    def set_pixmap(self, pm):
+        self._stop_movie()
+        self.base = pm
+        self._rescale()
+        self.w.update()
+
+    def set_movie(self, data):
+        """움직이는 GIF (bytes). 실패하면 False"""
+        self._stop_movie()
+        buf = QBuffer(self)
+        buf.setData(QByteArray(data))
+        buf.open(QIODevice.OpenModeFlag.ReadOnly)
+        movie = QMovie(buf, QByteArray(), self)
+        if not movie.isValid():
+            buf.close()
+            return False
+        self._mbuf, self.movie = buf, movie
+        movie.frameChanged.connect(self._on_frame)
+        movie.start()
+        self._on_frame()
+        return True
+
+    def _stop_movie(self):
+        if self.movie is not None:
+            self.movie.stop()
+            self.movie.deleteLater()
+            self.movie = None
+        if self._mbuf is not None:
+            self._mbuf.close()
+            self._mbuf.deleteLater()
+            self._mbuf = None
+
+    def _on_frame(self, *_):
+        if self.movie is None:
+            return
+        pm = self.movie.currentPixmap()
+        if not pm.isNull():
+            self.base = pm
+            self._rescale()
+            self.w.update()
+
+    def set_size(self, size):
+        self.size = size
+        self._rescale()
+
+    def _rescale(self):
+        dpr = max(1.0, self.w.devicePixelRatioF())
+        t = max(8, int(self.size * dpr))
+        self.scaled = self.base.scaled(t, t, Qt.AspectRatioMode.KeepAspectRatio,
+                                       Qt.TransformationMode.SmoothTransformation)
+
+    def draw_size(self):
+        iw, ih = max(1, self.scaled.width()), max(1, self.scaled.height())
+        k = min(self.size / iw, self.size / ih)
+        return iw * k, ih * k
+
+    def image_rect(self):
+        """눌림 효과 없는 상태의 그림 영역"""
+        dw, dh = self.draw_size()
+        cx = self.slot.center().x()
+        if self.w.flipped:
+            return QRectF(cx - dw / 2, self.slot.top(), dw, dh)
+        return QRectF(cx - dw / 2, self.slot.bottom() - dh, dw, dh)
+
+    # 키캡 눌림 / 뵤잉
+    def press(self):
+        self.anim.stop()
+        self.anim.setStartValue(self.squash)
+        self.anim.setEndValue(0.22)
+        self.anim.setDuration(80)
+        self.anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutQuad))
+        self.anim.start()
+
+    def release(self):
+        self.anim.stop()
+        curve = QEasingCurve(QEasingCurve.Type.OutElastic)
+        curve.setAmplitude(1.0)
+        curve.setPeriod(0.28)
+        self.anim.setStartValue(self.squash if self.squash > 0.05 else 0.22)
+        self.anim.setEndValue(0.0)
+        self.anim.setDuration(850)
+        self.anim.setEasingCurve(curve)
+        self.anim.start()
+
+    def settle(self):
+        """소리 없이 원래 모양으로 (드래그 시작 시)"""
+        self.anim.stop()
+        self.anim.setStartValue(self.squash)
+        self.anim.setEndValue(0.0)
+        self.anim.setDuration(120)
+        self.anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutQuad))
+        self.anim.start()
+
+    def bop(self, strength):
+        """키보드 칠 때 작게 도잉"""
+        self.anim.stop()
+        curve = QEasingCurve(QEasingCurve.Type.OutElastic)
+        curve.setAmplitude(1.0)
+        curve.setPeriod(0.3)
+        self.anim.setStartValue(max(strength, self.squash))
+        self.anim.setEndValue(0.0)
+        self.anim.setDuration(450)
+        self.anim.setEasingCurve(curve)
+        self.anim.start()
+
+    def boing(self):
+        self.squash = 0.22
+        self.release()
+
+    def paint(self, p):
+        dw, dh = self.draw_size()
+        sq = max(-0.35, min(0.3, self.squash))
+        w, h = dw * (1 + sq * 0.6), dh * (1 - sq)
+        cx = self.slot.center().x()
+        src = QRectF(0, 0, self.scaled.width(), self.scaled.height())
+        p.setOpacity(1.0 if self.online else 0.4)
+        if self.w.flipped:      # 위쪽 선에 거꾸로 매달림 (손이 선에 닿도록 뒤집음)
+            top = self.slot.top()
+            p.save()
+            p.translate(cx - w / 2, top + h)
+            p.scale(1, -1)
+            p.drawPixmap(QRectF(0, 0, w, h), self.scaled, src)
+            p.restore()
+            dot_y = top + dh
+        else:
+            bottom = self.slot.bottom()
+            p.drawPixmap(QRectF(cx - w / 2, bottom - h, w, h), self.scaled, src)
+            dot_y = bottom - dh
+        p.setOpacity(1.0)
+        if self.uid:   # 친구 접속 상태 점
+            d = max(7.0, self.size * 0.15)
+            p.setPen(QPen(QColor("white"), 1.5))
+            p.setBrush(QColor("#38c75a") if self.online else QColor("#9e9e9e"))
+            p.drawEllipse(QRectF(cx + dw / 2 - d, dot_y - (d if self.w.flipped else 0), d, d))
+
+    # 말풍선
+    def set_bubble(self, text, ms, queue=False):
+        """queue=True 면 지금 말풍선이 끝난 뒤에 순서대로 보여줌"""
+        if queue and self.bubble_text:
+            self.bubble_queue.append((text, ms))
+            return
+        self.bubble_text = text
+        if ms > 0:
+            self.bubble_timer.start(ms)
+        else:                       # 누를 때까지 떠 있음
+            self.bubble_timer.stop()
+        self.w.place()              # 긴 말풍선이면 창 높이도 맞춤
+
+    def clear_bubble(self):
+        if self.bubble_queue:
+            text, ms = self.bubble_queue.pop(0)
+            self.bubble_text = None
+            self.set_bubble(text, ms)
+            return
+        self.bubble_text = None
+        self.bubble_path = None
+        self.bubble_rect = QRectF()
+        self.w.place()
+
+
+class KeyHook:
+    """Windows: 어떤 프로그램에서든 키를 누르면 알려줌.
+    어떤 키를 눌렀는지는 기록하지 않고 '눌렸다'는 사실만 씀. 꾹 누르고 있는 반복 입력은 무시."""
+
+    def __init__(self, on_press):
+        self.on_press = on_press
+        self.hook = None
+        self.down = set()
+        self._proc = None
+
+    def start(self):
+        if sys.platform != "win32" or self.hook:
+            return bool(self.hook)
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u, k = ctypes.windll.user32, ctypes.windll.kernel32
+            LRESULT = ctypes.c_ssize_t
+            HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+            class KBD(ctypes.Structure):
+                _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
+                            ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+            u.SetWindowsHookExW.restype = wintypes.HHOOK
+            u.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+            u.CallNextHookEx.restype = LRESULT
+            u.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+            u.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+            k.GetModuleHandleW.restype = wintypes.HMODULE
+            k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+
+            def proc(code, wparam, lparam):
+                try:
+                    if code == 0:
+                        vk = ctypes.cast(lparam, ctypes.POINTER(KBD)).contents.vkCode
+                        if wparam in (0x100, 0x104):          # WM_KEYDOWN / WM_SYSKEYDOWN
+                            if vk not in self.down:
+                                self.down.add(vk)
+                                self.on_press()
+                        elif wparam in (0x101, 0x105):        # WM_KEYUP / WM_SYSKEYUP
+                            self.down.discard(vk)
+                except Exception:
+                    pass
+                return u.CallNextHookEx(None, code, wparam, lparam)
+
+            self._u = u
+            self._proc = HOOKPROC(proc)            # 참조를 들고 있어야 함
+            self.hook = u.SetWindowsHookExW(13, self._proc, k.GetModuleHandleW(None), 0)   # WH_KEYBOARD_LL
+            if not self.hook:
+                log("키보드 감지를 켜지 못했어요")
+            return bool(self.hook)
+        except Exception as e:
+            log(f"키보드 감지 실패: {e}")
+            self.hook = None
+            return False
+
+    def stop(self):
+        if self.hook:
+            try:
+                self._u.UnhookWindowsHookEx(self.hook)
+            except Exception:
+                pass
+            self.hook = None
+            self.down.clear()
+
+
+STYLE = """
+    QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; font-size: 10pt; }
+    QTabWidget::pane { border: 1px solid #ddd6cc; border-radius: 8px; background: #fbf9f6; top: -1px; }
+    QTabBar::tab { background: #e9e3da; padding: 7px 14px; border-top-left-radius: 8px; border-top-right-radius: 8px;
+                   margin-right: 2px; }
+    QTabBar::tab:selected { background: #fbf9f6; font-weight: bold; }
+    QLineEdit, QComboBox, QSpinBox { background: #ffffff; border: 1px solid #cfc6b8; border-radius: 6px; padding: 4px 6px; }
+    QPushButton { background: #7d6a5a; color: white; border: none; border-radius: 6px; padding: 5px 12px; }
+    QPushButton:hover { background: #6a594b; }
+    QPushButton#danger { background: #c0574b; }
+    QPushButton#light { background: #e3dbcf; color: #4a3f36; }
+    QLabel#hint { color: #9a8f82; font-size: 9pt; }
+    QLabel#title { font-weight: bold; color: #5a4a3d; padding-top: 6px; }
+"""
+
+
+def checkbox_style():
+    """체크 상자를 진하게: 갈색 테두리, 체크하면 갈색 바탕에 흰 체크"""
+    check = bundled_path("check.svg").replace("\\", "/")
+    img = f"image: url({check});" if check else ""
+    return ("QCheckBox { spacing: 8px; color: #3b3129; }"
+            "QCheckBox::indicator { width: 18px; height: 18px; border: 2px solid #7d6a5a; border-radius: 4px;"
+            " background: #ffffff; }"
+            "QCheckBox::indicator:hover { border-color: #5a4a3d; }"
+            f"QCheckBox::indicator:checked {{ background: #7d6a5a; {img} }}")
+
+
+def _row(*widgets):
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    for w in widgets:
+        if isinstance(w, str):
+            lay.addStretch(1)
+        else:
+            lay.addWidget(w)
+    return box
+
+
+def _hint(text):
+    lb = QLabel(text)
+    lb.setObjectName("hint")
+    lb.setWordWrap(True)
+    return lb
+
+
+class SettingsWindow(QWidget):
+    """모든 설정을 한 창에서. 창을 닫으면 자동으로 저장·적용."""
+
+    SOUND_ROWS = (("정각 알람음", "chime_sound", "custom_chime"),
+                  ("내 곰람이 누를 때 (친구도 들음)", "click_sound", "custom_click"),
+                  ("받은 메시지 기본 소리", "message_sound", "custom_msg"),
+                  ("내 메시지 소리 (친구가 들음)", "send_msg_sound", "custom_smsg"))
+
+    def __init__(self, owner):
+        super().__init__(None, Qt.WindowType.Window)
+        self.o = owner
+        self.setWindowTitle(f"{APP_NAME} 설정")
+        self.resize(440, 560)
+        self.setStyleSheet(STYLE + checkbox_style())
+        self.fedits = {}            # 친구 uid -> 바꾼 설정 (닫을 때 저장)
+        self.cur_uid = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs, 1)
+        self._build_character()
+        self._build_alarm()
+        self._build_sound()
+        self._build_friends()
+        self._build_general()
+        bottom = _row(_hint("창을 닫으면 자동으로 저장돼요."), "stretch")
+        btn = QPushButton("저장하고 닫기")
+        btn.clicked.connect(self.close)
+        bottom.layout().addWidget(btn)
+        lay.addWidget(bottom)
+
+    # ---------- 탭 만들기
+    def _tab(self, name, key):
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setContentsMargins(14, 14, 14, 14)
+        form.setVerticalSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        page.setProperty("key", key)
+        self.tabs.addTab(page, name)
+        return form
+
+    def _build_character(self):
+        f = self._tab("캐릭터", "character")
+        self.preview = QLabel()
+        self.preview.setFixedSize(96, 96)
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        b1, b2 = QPushButton("이미지 바꾸기…"), QPushButton("기본 캐릭터로")
+        b2.setObjectName("light")
+        b1.clicked.connect(lambda: (self.o._change_image(), self._refresh_preview()))
+        b2.clicked.connect(lambda: (self.o._reset_image(), self._refresh_preview()))
+        f.addRow(self.preview, _row(b1, b2, "stretch"))
+        f.addRow("", _hint("PNG(배경 투명 추천)나 GIF. 그림 맨 아래가 작업 표시줄 선에 닿아요."))
+        self.size_cb = QComboBox()
+        for label, v in SIZES:
+            self.size_cb.addItem(f"{label} ({v}px)", v)
+        f.addRow("크기", self.size_cb)
+        self.kb_cb = QComboBox()
+        for label, v in TYPE_BOUNCES:
+            self.kb_cb.addItem(label, v)
+        if sys.platform != "win32":
+            self.kb_cb.setEnabled(False)
+        f.addRow("키보드 칠 때 도잉도잉", self.kb_cb)
+        self.screen_cb = QComboBox()
+        f.addRow("표시할 모니터", self.screen_cb)
+        rp = QPushButton("위치 초기화")
+        rp.setObjectName("light")
+        rp.clicked.connect(self.o._reset_position)
+        f.addRow("위치", _row(rp, "stretch"))
+        f.addRow("", _hint("좌우 위치는 캐릭터를 잡고 끌어서 옮겨요."))
+
+    def _build_alarm(self):
+        f = self._tab("정각 알림", "alarm")
+        self.chime_text = QLineEdit()
+        self.chime_text.setMaxLength(60)
+        f.addRow("알림 말투", self.chime_text)
+        f.addRow("", _hint("{오전오후} → 오전/오후,  {시} → 1~12,  {24시} → 0~23\n예) {오전오후} {시}시다곰!"))
+        self.count_cb = QComboBox()
+        for label, v in CHIME_COUNTS:
+            self.count_cb.addItem(label, v)
+        f.addRow("알람 횟수", self.count_cb)
+        f.addRow("", _hint("알람이 울리는 중에 캐릭터나 말풍선을 누르면 꺼져요."))
+
+    def _build_sound(self):
+        f = self._tab("소리", "sound")
+        self.vol_cb = QComboBox()
+        for label, v in VOLUMES:
+            self.vol_cb.addItem(label, v)
+        f.addRow("음량", self.vol_cb)
+        self.sound_labels = {}
+        for label, key, base in self.SOUND_ROWS:
+            name = QLabel()
+            self.sound_labels[key] = name
+            ch, pl = QPushButton("바꾸기…"), QPushButton("듣기")
+            pl.setObjectName("light")
+            ch.clicked.connect(lambda _=False, k=key, b=base: (self.o._choose_sound(k, b), self._refresh_sounds()))
+            pl.clicked.connect(lambda _=False, k=key: self._play(k))
+            f.addRow(label, _row(name, "stretch", pl, ch))
+        f.addRow("", _hint("wav, mp3, ogg, m4a, flac. 친구에게 들리는 소리는 200KB 이하만 전달돼요."))
+        rs = QPushButton("기본 소리로 되돌리기")
+        rs.setObjectName("light")
+        rs.clicked.connect(lambda: (self.o._reset_sounds(), self._refresh_sounds()))
+        f.addRow("", _row(rs, "stretch"))
+
+    def _build_friends(self):
+        f = self._tab("친구", "friends")
+        self.friend_form = f
+        if not self.o.net:
+            f.addRow(_hint("친구 기능이 꺼져 있어요. firebase_config.json을 넣고 exe를 다시 만들어야 해요."))
+            return
+        self.code_lb = QLabel()
+        cp = QPushButton("복사")
+        cp.setObjectName("light")
+        cp.clicked.connect(self.o._copy_code)
+        f.addRow("내 친구 코드", _row(self.code_lb, "stretch", cp))
+        self.add_edit = QLineEdit()
+        self.add_edit.setPlaceholderText("친구 코드 입력")
+        ab = QPushButton("추가")
+        ab.clicked.connect(self._add_friend)
+        self.add_edit.returnPressed.connect(self._add_friend)
+        f.addRow("친구 추가", _row(self.add_edit, ab))
+        self.name_edit = QLineEdit()
+        self.name_edit.setMaxLength(20)
+        f.addRow("내 이름", self.name_edit)
+        self.poke_edit = QLineEdit()
+        self.poke_edit.setMaxLength(20)
+        f.addRow("콕 문구", self.poke_edit)
+        self.online_ck = QCheckBox("친구에게 접속 중으로 보이기")
+        f.addRow("", self.online_ck)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        f.addRow(line)
+        t = QLabel("친구별 설정")
+        t.setObjectName("title")
+        f.addRow(t)
+        self.friend_cb = QComboBox()
+        self.friend_cb.currentIndexChanged.connect(self._friend_changed)
+        f.addRow("친구", self.friend_cb)
+        self.f_size = QComboBox()
+        for label, v in FRIEND_SIZES:
+            self.f_size.addItem(label, v)
+        f.addRow("크기", self.f_size)
+        self.f_time = QSpinBox()
+        self.f_time.setRange(0, 3600)
+        self.f_time.setSuffix(" 초")
+        self.f_time.setSpecialValueText("누를 때까지")
+        f.addRow("메시지 표시 시간", self.f_time)
+        self.f_mode = QComboBox()
+        for label, v in (("친구가 정한 소리", "friend"), ("내 기본 소리", "mine"), ("직접 고른 소리", "custom")):
+            self.f_mode.addItem(label, v)
+        pick = QPushButton("직접 고르기…")
+        pick.setObjectName("light")
+        pick.clicked.connect(self._pick_friend_sound)
+        f.addRow("알림음", _row(self.f_mode, pick))
+        self.f_sound = QCheckBox("콕·메시지 알림 소리 켜기")
+        f.addRow("", self.f_sound)
+        chat, delete = QPushButton("대화하기"), QPushButton("친구 삭제")
+        delete.setObjectName("danger")
+        chat.clicked.connect(self._chat)
+        delete.clicked.connect(self._delete_friend)
+        f.addRow("", _row(chat, "stretch", delete))
+        self.friend_widgets = [self.f_size, self.f_time, self.f_mode, pick, self.f_sound, chat, delete]
+
+    def _build_general(self):
+        f = self._tab("일반", "general")
+        self.auto_ck = QCheckBox("컴퓨터 시작 시 자동 실행")
+        f.addRow(self.auto_ck)
+        self.upd_ck = QCheckBox("새 버전 자동으로 확인")
+        chk = QPushButton("지금 확인")
+        chk.setObjectName("light")
+        chk.clicked.connect(lambda: self.o.updater.check(manual=True))
+        f.addRow(_row(self.upd_ck, "stretch", chk))
+        f.addRow(_hint(f"지금 버전: {APP_VERSION}"))
+        q = QPushButton(f"{APP_NAME} 종료")
+        q.setObjectName("danger")
+        q.clicked.connect(self.o._quit)
+        f.addRow(_row(q, "stretch"))
+
+    # ---------- 값 채우기
+    def reload(self):
+        c = self.o.cfg
+        self._refresh_preview()
+        self._set_cb(self.size_cb, c["size"])
+        self._set_cb(self.kb_cb, float(c.get("type_bounce", 0.14)))
+        self.screen_cb.clear()
+        primary = QGuiApplication.primaryScreen()
+        for i, sc in enumerate(QGuiApplication.screens(), 1):
+            self.screen_cb.addItem(f"{i}번 모니터" + (" (주 모니터)" if sc == primary else ""),
+                                   "" if sc == primary else sc.name())
+        self._set_cb(self.screen_cb, c.get("screen") or "")
+        self.screen_cb.setEnabled(self.screen_cb.count() > 1)
+        self.chime_text.setText(c.get("chime_text") or DEFAULT_CONFIG["chime_text"])
+        self._set_cb(self.count_cb, int(c.get("chime_count", 0)))
+        self._set_cb(self.vol_cb, float(c.get("volume", 0.7)))
+        self._refresh_sounds()
+        self.auto_ck.setChecked(bool(c.get("autostart")))
+        self.upd_ck.setChecked(bool(c.get("auto_update", True)))
+        if self.o.net:
+            self.code_lb.setText(c.get("code") or "(연결 중)")
+            self.name_edit.setText(c.get("name", ""))
+            self.poke_edit.setText(c.get("poke_text") or "콕!")
+            self.online_ck.setChecked(bool(c.get("show_online", True)))
+            self.fedits = {}
+            self.cur_uid = None
+            self.friend_cb.blockSignals(True)
+            self.friend_cb.clear()
+            for s in sorted(self.o.friends.values(), key=lambda x: x.name):
+                self.friend_cb.addItem(f"{s.name} ({'접속 중' if s.online else '오프라인'})", s.uid)
+            self.friend_cb.blockSignals(False)
+            self._friend_changed()
+
+    def select(self, key, uid=None):
+        for i in range(self.tabs.count()):
+            if self.tabs.widget(i).property("key") == key:
+                self.tabs.setCurrentIndex(i)
+        if uid and self.o.net:
+            i = self.friend_cb.findData(uid)
+            if i >= 0:
+                self.friend_cb.setCurrentIndex(i)
+
+    @staticmethod
+    def _set_cb(cb, value):
+        i = cb.findData(value)
+        if i >= 0:
+            cb.setCurrentIndex(i)
+
+    def _refresh_preview(self):
+        pm = self.o.me.base
+        self.preview.setPixmap(pm.scaled(88, 88, Qt.AspectRatioMode.KeepAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation))
+
+    def _refresh_sounds(self):
+        for _, key, _b in self.SOUND_ROWS:
+            v = self.o.cfg.get(key) or ""
+            if not v or v == DEFAULT_CONFIG.get(key):
+                text = "기본"
+            else:
+                text = os.path.basename(v)
+                if len(text) > 18:
+                    text = text[:15] + "…"
+            self.sound_labels[key].setText(text)
+
+    def _play(self, key):
+        path = self.o.cfg.get(key)
+        if not path:
+            path = (self.o.cfg.get("click_sound") if key != "send_msg_sound" else "")
+        if path:
+            self.o.sound(path)
+
+    # ---------- 친구
+    def _store_friend(self):
+        if self.cur_uid:
+            self.fedits[self.cur_uid] = {"size": self.f_size.currentData(), "msg_time": self.f_time.value(),
+                                         "sound_mode": self.f_mode.currentData(), "sound": self.f_sound.isChecked()}
+
+    def _friend_changed(self, *_):
+        self._store_friend()
+        uid = self.friend_cb.currentData()
+        self.cur_uid = uid
+        for w in self.friend_widgets:
+            w.setEnabled(bool(uid))
+        if not uid:
+            return
+        pref = dict(self.o.fpref(uid))
+        pref.update(self.fedits.get(uid, {}))
+        self._set_cb(self.f_size, pref["size"])
+        self.f_time.setValue(int(pref["msg_time"]))
+        self._set_cb(self.f_mode, pref["sound_mode"])
+        self.f_sound.setChecked(bool(pref["sound"]))
+
+    def _pick_friend_sound(self):
+        s = self.o.friends.get(self.cur_uid)
+        if s:
+            self.o._choose_friend_sound(s)
+            if self.o.fpref(s.uid)["sound_mode"] == "custom":
+                self._set_cb(self.f_mode, "custom")
+
+    def _chat(self):
+        s = self.o.friends.get(self.cur_uid)
+        if s:
+            self.o.open_chat(s)
+
+    def _delete_friend(self):
+        s = self.o.friends.get(self.cur_uid)
+        if s:
+            self._store_friend()
+            self.o._remove_friend(s)
+            if s.uid not in self.o.friends:
+                self.fedits.pop(s.uid, None)
+                self.cur_uid = None
+                self.friend_cb.removeItem(self.friend_cb.currentIndex())
+
+    def _add_friend(self):
+        code = self.add_edit.text().strip()
+        if code and self.o.net:
+            self.o.net.add_friend(code)
+            self.add_edit.clear()
+
+    # ---------- 닫을 때 저장
+    def apply(self):
+        o, c = self.o, self.o.cfg
+        relayout = False
+        if self.size_cb.currentData() != c["size"]:
+            c["size"] = self.size_cb.currentData()
+            relayout = True
+        if self.screen_cb.currentData() is not None and self.screen_cb.currentData() != (c.get("screen") or ""):
+            c["screen"] = self.screen_cb.currentData()
+            relayout = True
+        c["type_bounce"] = self.kb_cb.currentData()
+        o._apply_type_bounce()
+        text = self.chime_text.text().strip()
+        c["chime_text"] = text or DEFAULT_CONFIG["chime_text"]
+        c["chime_count"] = self.count_cb.currentData()
+        c["volume"] = self.vol_cb.currentData()
+        if bool(self.auto_ck.isChecked()) != bool(c.get("autostart")):
+            c["autostart"] = self.auto_ck.isChecked()
+            set_autostart(c["autostart"])
+        c["auto_update"] = self.upd_ck.isChecked()
+        if o.net:
+            name = self.name_edit.text().strip()[:20]
+            if name and name != c.get("name"):
+                c["name"] = name
+                o.net.set_name(name)
+            c["poke_text"] = self.poke_edit.text().strip()[:20] or "콕!"
+            vis = self.online_ck.isChecked()
+            if vis != bool(c.get("show_online", True)):
+                c["show_online"] = vis
+                o.net.set_visible(vis)
+            self._store_friend()
+            for uid, d in self.fedits.items():
+                before = o.fpref(uid)["size"]
+                c["friend_prefs"].setdefault(uid, {}).update(d)
+                if d.get("size") != before:
+                    relayout = True
+        save_config(c)
+        if relayout:
+            o.relayout()
+
+    def closeEvent(self, e):
+        try:
+            self.apply()
+            self.o.me.set_bubble("설정을 저장했어요!", 2000)
+        except Exception as ex:
+            log(f"설정 저장 실패: {ex}")
+        super().closeEvent(e)
+
+
+class ChatWindow(QWidget):
+    """친구와의 대화창: 지난 대화 기록, 이모티콘, 글자 수 표시"""
+
+    def __init__(self, owner, uid):
+        super().__init__(None, Qt.WindowType.Window)
+        self.owner, self.uid = owner, uid
+        self.resize(380, 520)
+        self.setStyleSheet("""
+            QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; font-size: 10pt; }
+            QTextBrowser { background: #ffffff; border: 1px solid #ddd6cc; border-radius: 10px; padding: 6px; }
+            QLineEdit { background: #ffffff; border: 1px solid #cfc6b8; border-radius: 8px; padding: 6px 8px; }
+            QPushButton { background: #7d6a5a; color: white; border: none; border-radius: 8px; padding: 6px 14px; }
+            QPushButton:hover { background: #6a594b; }
+            QToolButton { border: none; border-radius: 6px; font-size: 14pt; padding: 2px;
+                          font-family: 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji'; }
+            QToolButton:hover { background: #e6dfd4; }
+            QLabel#count { color: #9a8f82; }
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+        self.view = QTextBrowser()
+        self.view.setOpenLinks(False)
+        lay.addWidget(self.view, 1)
+        self._stick = True              # 맨 아래를 보고 있으면 새 메시지가 와도 맨 아래 유지
+        self._refreshing = False
+        sb = self.view.verticalScrollBar()
+        sb.rangeChanged.connect(lambda *_: sb.setValue(sb.maximum()) if self._stick else None)
+        sb.valueChanged.connect(self._on_scroll)
+        self.grid = QGridLayout()
+        self.grid.setSpacing(2)
+        self._fill_emojis()
+        lay.addLayout(self.grid)
+        row = QHBoxLayout()
+        self.input = QLineEdit()
+        self.input.setMaxLength(MSG_MAX)
+        self.input.setPlaceholderText(f"메시지 입력 (Enter로 보내기, {MSG_MAX}자까지)")
+        self.input.returnPressed.connect(self._send)
+        self.count = QLabel(f"0/{MSG_MAX}")
+        self.count.setObjectName("count")
+        self.input.textChanged.connect(lambda t: self.count.setText(f"{len(t)}/{MSG_MAX}"))
+        btn = QPushButton("보내기")
+        btn.clicked.connect(self._send)
+        row.addWidget(self.input, 1)
+        row.addWidget(self.count)
+        row.addWidget(btn)
+        lay.addLayout(row)
+
+    def _on_scroll(self, v):
+        if not self._refreshing:       # 내용을 다시 그리는 중의 움직임은 무시
+            sb = self.view.verticalScrollBar()
+            self._stick = v >= sb.maximum() - 4
+
+    def _to_bottom(self):
+        if self._stick:
+            sb = self.view.verticalScrollBar()
+            sb.setValue(sb.maximum())
+
+    def _fill_emojis(self):
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        emojis = list(self.owner.cfg.get("emojis") or DEFAULT_CONFIG["emojis"])[:24]
+        cols = 9
+        for i, e in enumerate(emojis):
+            b = QToolButton()
+            b.setText(e)
+            b.setToolTip("누르면 입력칸에 넣어요")
+            b.clicked.connect(lambda _=False, e=e: self._insert(e))
+            self.grid.addWidget(b, i // cols, i % cols)
+        ed = QToolButton()
+        ed.setText("✏️")
+        ed.setToolTip("이모지 버튼 바꾸기")
+        ed.clicked.connect(self._edit_emojis)
+        n = len(emojis)
+        self.grid.addWidget(ed, n // cols, n % cols)
+
+    def _edit_emojis(self):
+        cur = " ".join(self.owner.cfg.get("emojis") or DEFAULT_CONFIG["emojis"])
+        text, ok = QInputDialog.getText(self, APP_NAME, "이모지 버튼에 넣을 이모지를 띄어쓰기로 구분해서 입력하세요 (24개까지)\n"
+                                        "Windows는 [윈도우 키 + .] 를 누르면 이모지를 고를 수 있어요.",
+                                        QLineEdit.EchoMode.Normal, cur)
+        if not ok:
+            return
+        items = [x for x in text.split() if x][:24]
+        self.owner.cfg["emojis"] = items or list(DEFAULT_CONFIG["emojis"])
+        save_config(self.owner.cfg)
+        for w in self.owner.chats.values():
+            w._fill_emojis()
+
+    def _insert(self, e):
+        self.input.insert(e)
+        self.input.setFocus()
+
+    def _send(self):
+        text = self.input.text().strip()
+        if text:
+            self.owner.send_message(self.uid, text)
+            self.input.clear()
+        self.input.setFocus()
+
+    def refresh(self):
+        name = self.owner.friend_name(self.uid)
+        s = self.owner.friends.get(self.uid)
+        state = "접속 중" if (s and s.online) else "오프라인"
+        self.setWindowTitle(f"{name} ({state}) - 곰람이 대화")
+        rows, last_day = [], None
+        for m in load_history(self.uid)[-300:]:
+            t = datetime.datetime.fromtimestamp(m.get("t", 0))
+            day = t.strftime("%Y년 %m월 %d일")
+            if day != last_day:
+                rows.append(f'<p align="center" style="color:#a39888; font-size:9pt;">— {day} —</p>')
+                last_day = day
+            text = html_escape(str(m.get("text", ""))).replace("\n", "<br>")
+            hm = t.strftime("%H:%M")
+            if m.get("me"):
+                rows.append(
+                    '<table width="100%" cellspacing="0"><tr><td align="right">'
+                    f'<span style="color:#a39888; font-size:8pt;">{hm}</span>&nbsp;'
+                    '<table cellpadding="7" cellspacing="0" style="background-color:#ffe08a;">'
+                    f'<tr><td>{text}</td></tr></table></td></tr></table>')
+            else:
+                rows.append(
+                    '<table width="100%" cellspacing="0"><tr><td align="left">'
+                    f'<span style="color:#7d6a5a; font-size:8pt;"><b>{html_escape(name)}</b></span><br>'
+                    '<table cellpadding="7" cellspacing="0" style="background-color:#ece6dd;">'
+                    f'<tr><td>{text}</td></tr></table>'
+                    f'<span style="color:#a39888; font-size:8pt;">{hm}</span></td></tr></table>')
+        if not rows:
+            rows.append('<p align="center" style="color:#a39888;">아직 대화가 없어요. 첫 메시지를 보내 보세요!</p>')
+        self._stick = True
+        self._refreshing = True
+        self.view.setHtml("".join(rows))
+        sb = self.view.verticalScrollBar()
+        sb.setValue(sb.maximum())
+        self._refreshing = False
+        for ms in (0, 50, 200):        # 글자 배치가 끝난 뒤에도 맨 아래로
+            QTimer.singleShot(ms, self._to_bottom)
+
+    def closeEvent(self, e):
+        self.owner.chats.pop(self.uid, None)
+        super().closeEvent(e)
+
+
+class Bridge(QObject):
+    event = Signal(str, object)
+
+
+# ---------------------------------------------------------------- 메인 위젯
+
+class Gomrami(QWidget):
+    BUBBLE_AREA = 120
+    MARGIN = 6
+    GAP = 8
+
+    def __init__(self, cfg, fb):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.Tool)
+        self.setWindowTitle(APP_NAME)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        if sys.platform == "darwin":
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
+        self.setMouseTracking(True)
+
+        self.cfg = cfg
+        self.flipped = False
+        self.anchor = None
+        self._env_key = None
+        self._fs_hidden = False
+        self.bfont = QFont()
+        self.bfont.setFamilies(["Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR",
+                                "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "sans-serif"])
+        self.bfont.setPointSize(10)
+
+        self.default_pm = make_default_pixmap()
+        self.me = Sprite(self, self.default_pm, cfg["size"])
+        self.load_my_image()
+        self.friends = {}
+        self._press = None          # (sprite, 시작 위치, 시작 중심 x)
+        self._dragging = False
+        self._last_poke = {}
+        self._pending_hello = set()
+        self._last_chime = None
+        self._chime_left = 0
+        self._alarm_until = 0.0
+        self._chime_bubble = None
+        self._error_shown = False
+        self.chats = {}             # 친구 uid -> 대화창
+        self.settings_win = None
+        self._declined = set()
+        self.updater = Updater()
+        self.updater.found.connect(self._on_update_found)
+        self.updater.none.connect(lambda msg: self.me.set_bubble(msg, 3500))
+        self.updater.failed.connect(lambda msg: self.me.set_bubble("업데이트를 받지 못했어요", 3500))
+        self.updater.downloaded.connect(self._on_update_downloaded)
+        QTimer.singleShot(15000, self._auto_check_update)
+        self.update_timer = QTimer(self)
+        self.update_timer.timeout.connect(self._auto_check_update)
+        self.update_timer.start(12 * 3600 * 1000)
+        self.keyhook = KeyHook(self._on_key)
+        self._apply_type_bounce()
+
+        self.chime_timer = QTimer(self)
+        self.chime_timer.setInterval(900)
+        self.chime_timer.timeout.connect(self._chime_step)
+        self.clock_timer = QTimer(self)
+        self.clock_timer.timeout.connect(self._check_hour)
+        self.clock_timer.start(1000)
+        self.raise_timer = QTimer(self)
+        self.raise_timer.timeout.connect(self._keep_on_top)
+        self.raise_timer.start(3000)
+        self.env_timer = QTimer(self)          # 작업 표시줄 이동·자동 숨김·전체 화면 감시
+        self.env_timer.timeout.connect(self._check_env)
+        self.env_timer.start(500)
+        QGuiApplication.instance().screenAdded.connect(lambda *_: self.relayout())
+        QGuiApplication.instance().screenRemoved.connect(lambda *_: QTimer.singleShot(200, self.relayout))
+
+        self.net = None
+        self.bridge = Bridge()
+        self.bridge.event.connect(self._on_net_event)
+        if fb:
+            self.net = FirebaseNet(fb["apiKey"], fb["databaseURL"], cfg.get("refresh_token", ""),
+                                   lambda n, *a: self.bridge.event.emit(n, a))
+
+        if cfg.get("autostart"):
+            set_autostart(True)   # 실행 파일 위치가 바뀌어도 매번 최신 경로로 등록
+
+        self.relayout()
+        if self.net:
+            QTimer.singleShot(500, self._start_net)
+
+    # ---- 소리 (전체 화면 중에는 조용히)
+    def sound(self, path):
+        if not self._fs_hidden:
+            play_sound(path, float(self.cfg.get("volume", 0.7)))
+
+    # ---- 내 이미지
+    def _my_image_file(self):
+        p = resolve_path(self.cfg.get("image"))
+        return p if p and os.path.exists(p) else ""
+
+    def load_my_image(self):
+        p = self._my_image_file()
+        if p:
+            if p.lower().endswith(".gif"):
+                try:
+                    with open(p, "rb") as f:
+                        if self.me.set_movie(f.read()):
+                            return
+                except OSError:
+                    pass
+            pm = QPixmap(p)
+            if not pm.isNull():
+                self.me.set_pixmap(pm)
+                return
+        self.me.set_pixmap(self.default_pm)
+
+    def my_sounds_payload(self):
+        """친구에게 들려줄 내 콕·메시지 소리 (200KB 이하만)"""
+        out = {}
+        for kind, key in (("poke", "click_sound"), ("msg", "send_msg_sound")):
+            p = resolve_path(self.cfg.get(key))
+            ext = os.path.splitext(p)[1].lower() if p else ""
+            if p and os.path.exists(p) and ext in SOUND_EXTS and os.path.getsize(p) <= SOUND_SHARE_LIMIT:
+                with open(p, "rb") as f:
+                    out[kind] = {"b64": base64.b64encode(f.read()).decode("ascii"), "ext": ext}
+        ver = hashlib.md5(json.dumps(out, sort_keys=True).encode()).hexdigest()[:10] if out else ""
+        return out, ver
+
+    def my_image_payload(self):
+        """친구에게 보낼 이미지 (base64, 버전)"""
+        p = self._my_image_file()
+        if not p:
+            return "", ""
+        b64 = ""
+        if p.lower().endswith(".gif") and os.path.getsize(p) <= GIF_SHARE_LIMIT:
+            with open(p, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+        else:
+            pm = QPixmap(p)
+            if not pm.isNull():
+                b64 = pixmap_to_b64(pm)
+        if not b64:
+            return "", ""
+        return b64, hashlib.md5(b64.encode()).hexdigest()[:10]
+
+    # ---- 배치
+    def fpref(self, uid):
+        pref = dict(FRIEND_PREF_DEFAULT)
+        saved = self.cfg["friend_prefs"].get(uid)
+        if isinstance(saved, dict):
+            pref.update(saved)
+        return pref
+
+    def set_fpref(self, uid, key, value):
+        self.cfg["friend_prefs"].setdefault(uid, {})[key] = value
+        save_config(self.cfg)
+
+    def size_of(self, s):
+        """내 곰람이는 내 크기, 친구 곰람이는 친구별 설정 (기본: 나와 같게)"""
+        if s is self.me or not s.uid:
+            return self.cfg["size"]
+        v = self.fpref(s.uid).get("size")
+        return v if v in [x for _, x in SIZES] else self.cfg["size"]
+
+    def sprites(self):
+        return list(self.friends.values()) + [self.me]
+
+    def target_screen(self):
+        name = self.cfg.get("screen") or ""
+        for sc in QGuiApplication.screens():
+            if sc.name() == name:
+                return sc
+        return QGuiApplication.primaryScreen()
+
+    def compute_anchor(self):
+        sc = self.target_screen()
+        g, ag = sc.geometry(), sc.availableGeometry()
+        primary = sc == QGuiApplication.primaryScreen()
+        tb = Win32.taskbar() if primary else None
+        dpr = sc.devicePixelRatio()
+        mode, line, ref, ltr = compute_placement(
+            sys.platform, (g.x(), g.y(), g.width(), g.height()),
+            (ag.x(), ag.y(), ag.width(), ag.height()), tb, dpr)
+        off = self.cfg["offsets"].get(mode)
+        if not isinstance(off, (int, float)):
+            off = self.default_offset(mode, g.x() + g.width(), dpr, primary)
+        cx = ref + off if ltr else ref - off
+        lo, hi = g.x() + self.cfg["size"] / 2, g.x() + g.width() - self.cfg["size"] / 2
+        return {"mode": mode, "line": line, "ref": ref, "ltr": ltr, "cx": max(lo, min(hi, cx)),
+                "g": (g.x(), g.y(), g.width(), g.height()), "dpr": dpr, "screen": sc.name(),
+                "autohide": bool(tb and tb["autohide"])}
+
+    def default_offset(self, mode, g_right, dpr, primary):
+        my = self.cfg["size"]
+        if mode in ("left", "right"):
+            return my / 2 + 8
+        if sys.platform == "darwin":
+            return 60
+        if primary:
+            cx = Win32.clock_center_x()            # Windows 10 은 시계 위치를 직접 찾음
+            if cx:
+                return max(my / 2, g_right - cx / dpr)
+        return 75
+
+    def relayout(self):
+        """크기까지 다시 계산 (이미지 크기·화면 배율이 바뀔 때)"""
+        for s in self.sprites():
+            s.set_size(self.size_of(s))
+        self.place()
+
+    def place(self):
+        a = self.compute_anchor()
+        self.anchor = a
+        self._env_key = (a["mode"], a["line"], a["ref"], a["cx"], a["g"], a["dpr"], a["screen"])
+        self.flipped = a["mode"] == "top"
+        my = self.cfg["size"]
+        friends = sorted(self.friends.values(), key=lambda s: (s.name, s.uid))
+        W = max(280, self.MARGIN * 2 + my + sum(s.size + self.GAP for s in friends))
+        fm = QFontMetrics(self.bfont)
+        need = max([0] + [fm.boundingRect(QRect(0, 0, BUBBLE_W, 4000), TEXT_FLAGS, b.bubble_text).height() + 34
+                          for b in self.sprites() if b.bubble_text])
+        H = max(self.BUBBLE_AREA, need) + int(max([my] + [s.size for s in friends]) * 1.3) + 4
+        self.setFixedSize(W, H)
+        gx, gy, gw, gh = a["g"]
+        cx = a["cx"]
+        if a["ltr"]:
+            win_x = cx - my / 2 - self.MARGIN
+        else:
+            win_x = cx + my / 2 + self.MARGIN - W
+        win_x = int(round(max(gx, min(gx + gw - W, win_x))))
+        oy = int(self.cfg.get("offset_y") or 0)
+        win_y = int(round(a["line"] + oy)) if self.flipped else int(round(a["line"] - oy - H))
+
+        def slot(x, size):
+            if self.flipped:
+                return QRectF(x, 0, size, size * 1.3)
+            return QRectF(x, H - size * 1.3, size, size * 1.3)
+
+        me_x = cx - my / 2 - win_x
+        self.me.slot = slot(me_x, my)
+        if a["ltr"]:
+            x = me_x + my + self.GAP
+            for s in friends:
+                s.slot = slot(x, s.size)
+                x += s.size + self.GAP
+        else:
+            x = me_x
+            for s in reversed(friends):
+                x -= self.GAP + s.size
+                s.slot = slot(x, s.size)
+        for s in self.sprites():
+            if s.bubble_text:
+                self.layout_bubble(s)
+        self.move(win_x, win_y)
+        self.update_mask()
+        self.update()
+
+    def layout_bubble(self, s):
+        fm = QFontMetrics(self.bfont)
+        tr = fm.boundingRect(QRect(0, 0, BUBBLE_W, 4000), TEXT_FLAGS, s.bubble_text)
+        pad, tail = 8, 8
+        bw, bh = tr.width() + pad * 2, tr.height() + pad * 2
+        ir = s.image_rect()
+        ax = ir.center().x()
+        bx = min(max(2.0, ax - bw / 2), self.width() - bw - 2)
+        if self.flipped:      # 캐릭터 아래에 말풍선
+            by = min(self.height() - bh - 2.0, ir.bottom() + 2 + tail)
+        else:                 # 캐릭터 위에 말풍선
+            by = max(2.0, ir.top() - 2 - tail - bh)
+        rect = QRectF(bx, by, bw, bh)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 10, 10)
+        tx = min(max(rect.left() + 12, ax), rect.right() - 12)
+        t = QPainterPath()
+        if self.flipped:
+            t.moveTo(tx - 6, rect.top() + 1)
+            t.lineTo(ax, rect.top() - tail)
+            t.lineTo(tx + 6, rect.top() + 1)
+            s.bubble_rect = rect.adjusted(-3, -tail - 3, 3, 3)
+        else:
+            t.moveTo(tx - 6, rect.bottom() - 1)
+            t.lineTo(ax, rect.bottom() + tail)
+            t.lineTo(tx + 6, rect.bottom() - 1)
+            s.bubble_rect = rect.adjusted(-3, -3, 3, tail + 3)
+        t.closeSubpath()
+        s.bubble_path = path.united(t)
+        s.bubble_text_rect = QRectF(bx + pad, by + pad, tr.width(), tr.height())
+
+    def unread_total(self):
+        return sum(int(v) for v in self.cfg.get("unread", {}).values() if isinstance(v, int))
+
+    def badge_rect(self):
+        """내 곰람이 옆 안 읽은 메시지 수 동그라미"""
+        if not self.unread_total() or self.me.slot.isNull():
+            return None
+        ir = self.me.image_rect()
+        d = 20.0
+        x = min(ir.right() - d * 0.4, self.width() - d - 1)
+        y = (ir.bottom() - d * 0.6) if self.flipped else (ir.top() - d * 0.4)
+        return QRectF(x, max(1.0, y), d, d)
+
+    def update_mask(self):
+        """투명한 부분은 클릭이 바탕화면으로 통과하도록 마스크 설정"""
+        reg = QRegion()
+        br = self.badge_rect()
+        if br is not None:
+            reg = reg.united(QRegion(br.toAlignedRect().adjusted(-2, -2, 2, 2)))
+        for s in self.sprites():
+            pad = int(s.size * 0.12)
+            reg = reg.united(QRegion(s.slot.toAlignedRect().adjusted(-pad, 0, pad, 0)))
+            if s.bubble_path is not None:
+                reg = reg.united(QRegion(s.bubble_rect.toAlignedRect()))
+        self.setMask(reg)
+
+    # ---- 환경 감시 (작업 표시줄 / 전체 화면)
+    def _check_env(self):
+        if sys.platform == "win32":
+            fs = Win32.is_fullscreen(int(self.winId()))
+            if fs and not self._fs_hidden:
+                self._fs_hidden = True
+                self.hide()
+            elif not fs and self._fs_hidden:
+                self._fs_hidden = False
+                self.show()
+                self.raise_()
+        if self._dragging:
+            return
+        a = self.compute_anchor()
+        key = (a["mode"], a["line"], a["ref"], a["cx"], a["g"], a["dpr"], a["screen"])
+        if key != self._env_key:
+            if self.anchor is None or a["dpr"] != self.anchor["dpr"]:
+                self.relayout()
+            else:
+                self.place()
+        # 자동 숨김 작업 표시줄이면 올라오고 내려갈 때 같이 움직이도록 자주 확인
+        self.env_timer.setInterval(100 if a["autohide"] else 500)
+
+    def _keep_on_top(self):
+        if not self._fs_hidden and not self._dragging:
+            self.raise_()
+
+    # ---- 그리기
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+                         | QPainter.RenderHint.TextAntialiasing)
+        for s in self.sprites():
+            s.paint(p)
+        p.setFont(self.bfont)
+        for s in self.sprites():
+            if s.bubble_path is not None:
+                p.setPen(QPen(QColor(40, 40, 40), 1.6))
+                p.setBrush(QColor(255, 255, 255, 245))
+                p.drawPath(s.bubble_path)
+                p.setPen(QColor(20, 20, 20))
+                p.drawText(s.bubble_text_rect, TEXT_FLAGS, s.bubble_text)
+        br = self.badge_rect()
+        if br is not None:              # 안 읽은 메시지 수
+            n = self.unread_total()
+            p.setPen(QPen(QColor("white"), 1.5))
+            p.setBrush(QColor("#e5483b"))
+            p.drawEllipse(br)
+            f = QFont(self.bfont)
+            f.setPointSize(8)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor("white"))
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter.value, "9+" if n > 9 else str(n))
+        p.end()
+
+    # ---- 마우스 (클릭 = 뵤잉/콕, 끌기 = 위치 이동)
+    def _sprite_at(self, pos):
+        for s in reversed(self.sprites()):
+            if s.slot.contains(pos):
+                return s
+        return None
+
+    def mousePressEvent(self, e):
+        br = self.badge_rect()
+        if br is not None and e.button() == Qt.MouseButton.LeftButton and br.adjusted(-2, -2, 2, 2).contains(e.position()):
+            uid = self.cfg.get("last_unread")            # 안 읽은 메시지 동그라미 → 그 친구 대화창
+            if uid not in self.friends:
+                uid = next((u for u, n in self.cfg["unread"].items() if n and u in self.friends), None)
+            if uid:
+                self.open_chat(self.friends[uid])
+            else:
+                self.cfg["unread"] = {}
+                save_config(self.cfg)
+                self.place()
+            return
+        if e.button() == Qt.MouseButton.LeftButton:
+            for b in self.sprites():          # 말풍선을 누르면 닫힘
+                if b.bubble_path is not None and b.bubble_path.contains(e.position()):
+                    if b is self.me and self.alarm_active():
+                        self.stop_alarm()
+                    else:
+                        b.bubble_timer.stop()
+                        b.clear_bubble()
+                    return
+        s = self._sprite_at(e.position())
+        if not s:
+            return
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._press = (s, e.globalPosition(), self.anchor["cx"])
+            self._dragging = False
+            s.press()
+        elif e.button() == Qt.MouseButton.RightButton:
+            self._show_menu(s)
+
+    def mouseMoveEvent(self, e):
+        if self._press and (e.buttons() & Qt.MouseButton.LeftButton):
+            s, start, start_cx = self._press
+            d = e.globalPosition() - start
+            if not self._dragging and (abs(d.x()) > 6 or abs(d.y()) > 6):
+                self._dragging = True
+                s.settle()
+                QToolTip.hideText()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self._dragging:
+                a = self.anchor
+                gx, _, gw, _ = a["g"]
+                half = self.cfg["size"] / 2
+                cx = max(gx + half, min(gx + gw - half, start_cx + d.x()))
+                self.cfg["offsets"][a["mode"]] = round(cx - a["ref"] if a["ltr"] else a["ref"] - cx)
+                self.place()
+            return
+        s = self._sprite_at(e.position())
+        if s and s is not self.me:
+            QToolTip.showText(e.globalPosition().toPoint(),
+                              f"{s.name} · {'접속 중' if s.online else '오프라인'}", self)
+        else:
+            QToolTip.hideText()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton or not self._press:
+            return
+        s = self._press[0]
+        self._press = None
+        if self._dragging:
+            self._dragging = False
+            self.unsetCursor()
+            save_config(self.cfg)
+            return
+        s.release()
+        if s is self.me and self.alarm_active():      # 알람이 울리는 중이면 누르면 꺼짐
+            self.stop_alarm()
+            return
+        if s is self.me:
+            self.sound(self.cfg.get("click_sound"))
+        else:
+            self.sound(self.friend_sound(s, "poke"))      # 친구 곰람이는 친구가 정한 소리로
+        if s is not self.me and self.net and s.uid:
+            now = time.time()
+            if now - self._last_poke.get(s.uid, 0) > 0.7:
+                self._last_poke[s.uid] = now
+                self.net.poke(s.uid, self.cfg.get("poke_text") or "콕!")
+
+    # ---- 메뉴
+    def _show_menu(self, s):
+        m = QMenu(self)
+        if s is self.me:
+            m.addAction("설정…").triggered.connect(lambda *_: self.open_settings())
+            if self.net:
+                code = self.cfg.get("code") or "(연결 중)"
+                m.addAction(f"내 친구 코드 복사: {code}").triggered.connect(lambda *_: self._copy_code())
+            m.addSeparator()
+            m.addAction(f"{APP_NAME} 종료").triggered.connect(lambda *_: self._quit())
+        else:
+            t = m.addAction(f"{s.name} ({'접속 중' if s.online else '오프라인'})")
+            t.setEnabled(False)
+            m.addSeparator()
+            m.addAction("대화하기…").triggered.connect(lambda *_, s=s: self.open_chat(s))
+            m.addAction("이 친구 설정…").triggered.connect(lambda *_, s=s: self.open_settings("friends", s.uid))
+        m.exec(QCursor.pos())
+
+    def _copy_code(self):
+        code = self.cfg.get("code")
+        if code:
+            QApplication.clipboard().setText(code)
+            self.me.set_bubble("친구 코드 복사했어요!", 2000)
+
+    def _add_friend_dialog(self):
+        code, ok = QInputDialog.getText(self, APP_NAME, "친구 코드를 입력하세요", QLineEdit.EchoMode.Normal, "")
+        if ok and code.strip():
+            self.net.add_friend(code)
+
+    def _rename(self):
+        name, ok = QInputDialog.getText(self, APP_NAME, "친구들에게 보일 이름", QLineEdit.EchoMode.Normal,
+                                        self.cfg.get("name", ""))
+        name = name.strip()[:20]
+        if ok and name:
+            self.cfg["name"] = name
+            save_config(self.cfg)
+            self.net.set_name(name)
+
+    # ---- 업데이트
+    def _auto_check_update(self):
+        if self.cfg.get("auto_update", True):
+            self.updater.check()
+
+    def _on_update_found(self, ver, url, notes, page):
+        if ver in self._declined:
+            return
+        text = f"새 버전 {ver}이(가) 나왔어요. (지금 {APP_VERSION})"
+        if notes.strip():
+            text += f"\n\n{notes.strip()}"
+        if Updater.can_replace_self():
+            text += "\n\n지금 업데이트할까요? 곰람이가 잠깐 꺼졌다가 다시 켜져요."
+        else:
+            text += "\n\n다운로드 페이지를 열까요?"
+        r = QMessageBox.question(None, f"{APP_NAME} 업데이트", text)
+        if r != QMessageBox.StandardButton.Yes:
+            self._declined.add(ver)
+            return
+        if Updater.can_replace_self():
+            self.me.set_bubble("업데이트 받는 중…", 0)
+            self.updater.download(url)
+        elif page:
+            QDesktopServices.openUrl(QUrl(page))
+
+    def _on_update_downloaded(self, path):
+        try:
+            Updater.replace_and_restart(path)
+        except Exception as e:
+            log(f"업데이트 적용 실패: {e}")
+            self.me.set_bubble("업데이트를 적용하지 못했어요", 3500)
+            return
+        self._quit()
+
+    # ---- 설정 창
+    def open_settings(self, tab=None, uid=None):
+        if self.settings_win is None:
+            self.settings_win = SettingsWindow(self)
+        w = self.settings_win
+        w.reload()
+        if tab:
+            w.select(tab, uid)
+        w.show()
+        w.raise_()
+        w.activateWindow()
+
+    # ---- 대화
+    def open_chat(self, s):
+        if self.cfg["unread"].pop(s.uid, None):          # 읽음 처리
+            save_config(self.cfg)
+            self.place()
+        w = self.chats.get(s.uid)
+        if w is None:
+            w = ChatWindow(self, s.uid)
+            self.chats[s.uid] = w
+        w.refresh()
+        w.show()
+        w.raise_()
+        w.activateWindow()
+
+    def send_message(self, uid, text):
+        text = text.strip()[:MSG_MAX]
+        if not text or not self.net:
+            return
+        self.net.message(uid, text)
+        append_history(uid, True, text)
+        secs = int(self.fpref(uid)["msg_time"])
+        self.me.set_bubble(text, secs * 1000)           # 내가 보낸 말도 내 곰람이 위에
+        if uid in self.chats:
+            self.chats[uid].refresh()
+
+    def friend_name(self, uid):
+        s = self.friends.get(uid)
+        return s.name if s else "친구"
+
+    def _edit_msg_time(self, s):
+        cur = int(self.fpref(s.uid)["msg_time"])
+        v, ok = QInputDialog.getInt(self, APP_NAME, f"{s.name}님 메시지를 몇 초 동안 띄울까요?\n(0을 넣으면 누를 때까지)",
+                                    cur, 0, 3600, 1)
+        if ok:
+            self.set_fpref(s.uid, "msg_time", int(v))
+
+    def _set_show_online(self, checked):
+        self.cfg["show_online"] = bool(checked)
+        save_config(self.cfg)
+        if self.net:
+            self.net.set_visible(bool(checked))
+        self.me.set_bubble("친구에게 접속 중으로 보여요" if checked else "친구에게 오프라인으로 보여요", 2500)
+
+    def _remove_friend(self, s):
+        r = QMessageBox.question(self, APP_NAME, f"{s.name}님을 친구에서 삭제할까요?")
+        if r == QMessageBox.StandardButton.Yes and self.net:
+            self.net.remove_friend(s.uid)
+            self.friends.pop(s.uid, None)
+            s.deleteLater()
+            self.place()
+
+    def _change_image(self):
+        path, _ = QFileDialog.getOpenFileName(self, "캐릭터 이미지 선택", os.path.expanduser("~"),
+                                              "이미지 (*.png *.jpg *.jpeg *.gif *.bmp *.webp)")
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            data = b""
+        os.makedirs(ASSET_DIR, exist_ok=True)
+        if is_animated_gif(data):                 # 움직이는 GIF는 그대로 복사
+            dest = os.path.join(ASSET_DIR, "my_character.gif")
+            with open(dest, "wb") as f:
+                f.write(data)
+            self.cfg["image"] = "assets/my_character.gif"
+            if len(data) > GIF_SHARE_LIMIT and self.net:
+                self.me.set_bubble("GIF가 커서 친구에게는 멈춘 그림으로 보여요", 3500)
+        else:
+            pm = QPixmap(path)
+            if pm.isNull():
+                QMessageBox.warning(self, APP_NAME, "이미지를 열 수 없어요.")
+                return
+            if max(pm.width(), pm.height()) > 512:
+                pm = pm.scaled(512, 512, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+            pm.save(os.path.join(ASSET_DIR, "my_character.png"), "PNG")
+            self.cfg["image"] = "assets/my_character.png"
+        save_config(self.cfg)
+        self.load_my_image()
+        self.relayout()
+        if self.net:
+            self.net.set_image(*self.my_image_payload())
+
+    def _reset_image(self):
+        self.cfg["image"] = ""
+        save_config(self.cfg)
+        self.load_my_image()
+        self.relayout()
+        if self.net:
+            self.net.set_image("", "")
+
+    def _set_size(self, v):
+        self.cfg["size"] = v
+        save_config(self.cfg)
+        self.relayout()
+
+    def _set_screen(self, name):
+        self.cfg["screen"] = "" if name == QGuiApplication.primaryScreen().name() else name
+        save_config(self.cfg)
+        self.relayout()
+
+    def _reset_position(self):
+        if self.anchor:
+            self.cfg["offsets"].pop(self.anchor["mode"], None)
+            save_config(self.cfg)
+            self.place()
+
+    def _toggle_autostart(self, checked):
+        self.cfg["autostart"] = bool(checked)
+        save_config(self.cfg)
+        if not set_autostart(bool(checked)):
+            QMessageBox.warning(self, APP_NAME, "자동 실행 설정에 실패했어요. gomrami.log를 확인하세요.")
+
+    def _choose_sound(self, key, base):
+        path, _ = QFileDialog.getOpenFileName(self, "소리 파일 선택", os.path.expanduser("~"),
+                                              "소리 파일 (" + " ".join("*" + e for e in SOUND_EXTS) + ")")
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in SOUND_EXTS:
+            QMessageBox.warning(self, APP_NAME, "wav, mp3, ogg, m4a, flac 파일만 쓸 수 있어요.")
+            return
+        os.makedirs(ASSET_DIR, exist_ok=True)
+        name = f"{base}_{int(time.time())}{ext}"      # 재생 중인 파일과 겹치지 않게 새 이름으로
+        try:
+            shutil.copyfile(path, os.path.join(ASSET_DIR, name))
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"소리 파일을 복사하지 못했어요.\n{e}")
+            return
+        old = resolve_path(self.cfg.get(key))
+        self.cfg[key] = f"assets/{name}"
+        save_config(self.cfg)
+        if old and os.path.basename(old).startswith(base + "_"):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        preload_sound(self.cfg[key])
+        QTimer.singleShot(300, lambda: self.sound(self.cfg[key]))      # 미리 듣기
+        msg = {"chime_sound": "알람음을 바꿨어요!", "click_sound": "내 곰람이 소리를 바꿨어요!",
+               "friend_click_sound": "내 콕 소리를 바꿨어요!", "send_msg_sound": "내 메시지 소리를 바꿨어요!",
+               "message_sound": "받은 메시지 기본 소리를 바꿨어요!"}[key]
+        if key in ("click_sound", "send_msg_sound"):
+            if os.path.getsize(resolve_path(self.cfg[key])) > SOUND_SHARE_LIMIT:
+                msg += "\n(200KB가 넘어서 친구에게는 전달되지 않아요)"
+            if self.net:
+                self.net.set_sounds(*self.my_sounds_payload())
+        self.me.set_bubble(msg, 3500)
+
+    def _set_friend_sound_mode(self, s, mode):
+        self.set_fpref(s.uid, "sound_mode", mode)
+        p = self.friend_sound(s, "poke")
+        if p:
+            self.sound(p)          # 미리 듣기
+
+    def _choose_friend_sound(self, s):
+        path, _ = QFileDialog.getOpenFileName(self, f"{s.name} 알림음 선택", os.path.expanduser("~"),
+                                              "소리 파일 (" + " ".join("*" + e for e in SOUND_EXTS) + ")")
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in SOUND_EXTS:
+            QMessageBox.warning(self, APP_NAME, "wav, mp3, ogg, m4a, flac 파일만 쓸 수 있어요.")
+            return
+        os.makedirs(ASSET_DIR, exist_ok=True)
+        name = f"custom_f_{s.uid[:12]}_{int(time.time())}{ext}"
+        try:
+            shutil.copyfile(path, os.path.join(ASSET_DIR, name))
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"소리 파일을 복사하지 못했어요.\n{e}")
+            return
+        old = resolve_path(self.fpref(s.uid).get("custom_sound"))
+        self.set_fpref(s.uid, "custom_sound", f"assets/{name}")
+        self.set_fpref(s.uid, "sound_mode", "custom")
+        if old and os.path.basename(old).startswith("custom_f_"):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        preload_sound(f"assets/{name}")
+        QTimer.singleShot(300, lambda: self.sound(f"assets/{name}"))
+        s.set_bubble("알림음을 바꿨어요!", 2500)
+
+    def friend_sound(self, s, kind):
+        """이 친구에게서 콕(poke)·메시지(msg)가 왔을 때 낼 소리"""
+        pref = self.fpref(s.uid)
+        if pref["sound_mode"] == "custom":
+            p = resolve_path(pref.get("custom_sound"))
+            if p and os.path.exists(p):
+                return p
+        if pref["sound_mode"] in ("friend", "custom"):
+            p = (getattr(s, "sounds", None) or {}).get(kind)
+            if p and os.path.exists(p):
+                return p
+        if kind == "msg":
+            return self.cfg.get("message_sound") or self.cfg.get("click_sound")
+        return self.cfg.get("click_sound")
+
+    def _reset_sounds(self):
+        self.stop_alarm()
+        for key, name in (("chime_sound", "cuckoo.wav"), ("click_sound", "boing.wav")):
+            old = resolve_path(self.cfg.get(key))
+            self.cfg[key] = DEFAULT_CONFIG[key]
+            src, dest = bundled_path(name), os.path.join(ASSET_DIR, name)
+            try:
+                if src:
+                    shutil.copyfile(src, dest)
+            except OSError as e:
+                log(f"기본 소리 되돌리기 실패({name}): {e}")
+            if old and os.path.basename(old).startswith(("custom_chime_", "custom_click_")):
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        for key, prefix in (("message_sound", "custom_msg_"), ("friend_click_sound", "custom_fclick_"),
+                            ("send_msg_sound", "custom_smsg_")):
+            old = resolve_path(self.cfg.get(key))
+            self.cfg[key] = ""
+            if old and os.path.basename(old).startswith(prefix):
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        ensure_default_sounds()
+        save_config(self.cfg)
+        if self.net:
+            self.net.set_sounds(*self.my_sounds_payload())
+        self.me.set_bubble("기본 소리로 되돌렸어요!", 2500)
+
+    def _set_friend_size(self, s, v):
+        self.set_fpref(s.uid, "size", v)
+        self.relayout()
+
+    def _set_chime_count(self, v):
+        self.cfg["chime_count"] = v
+        save_config(self.cfg)
+
+    def _set_volume(self, v):
+        self.cfg["volume"] = v
+        save_config(self.cfg)
+        self.sound(self.cfg.get("click_sound"))       # 바뀐 음량 미리 듣기
+
+    # ---- 키보드 칠 때 도잉도잉
+    def _on_key(self):
+        v = float(self.cfg.get("type_bounce", 0.0))
+        if v > 0 and not self._fs_hidden and not self._dragging and not self._press:
+            self.me.bop(v)
+
+    def _apply_type_bounce(self):
+        if float(self.cfg.get("type_bounce", 0.0)) > 0:
+            self.keyhook.start()
+        else:
+            self.keyhook.stop()
+
+    def _set_type_bounce(self, v):
+        self.cfg["type_bounce"] = v
+        save_config(self.cfg)
+        self._apply_type_bounce()
+        if v > 0:
+            self.me.bop(v)          # 미리보기
+
+    def _quit(self):
+        if self.settings_win is not None and self.settings_win.isVisible():
+            self.settings_win.close()          # 닫으면서 저장
+        for w in list(self.chats.values()):
+            w.close()
+        self.keyhook.stop()
+        self.clock_timer.stop()
+        self.chime_timer.stop()
+        self.hide()
+        if self.net:
+            self.net.go_offline()
+        QApplication.quit()
+
+    # ---- 정각 알림
+    def _check_hour(self):
+        now = datetime.datetime.now()
+        key = (now.date(), now.hour)
+        if now.minute == 0 and key != self._last_chime:
+            self._last_chime = key
+            self.chime(now.hour)
+
+    def chime(self, hour):
+        cnt = int(self.cfg.get("chime_count", 0))
+        n = (hour % 12 or 12) if cnt == 0 else max(0, cnt)
+        # 긴 알람음은 끝까지 울린 뒤 다음 번이 울리도록 간격을 늘림
+        interval = max(900, sound_duration_ms(self.cfg.get("chime_sound")) + 200)
+        self.chime_timer.setInterval(interval)
+        text = self.chime_text(hour)
+        self._chime_bubble = text
+        self.me.set_bubble(text, max(5000, n * interval + 1500))
+        self._chime_left = n
+        self._alarm_until = time.time() + n * interval / 1000
+        if n:
+            self._chime_step()
+            self.chime_timer.start()
+
+    def alarm_active(self):
+        return self.chime_timer.isActive() or time.time() < self._alarm_until
+
+    def stop_alarm(self):
+        """정각 알람을 끔 (울리는 소리, 남은 횟수, 시간 말풍선)"""
+        self.chime_timer.stop()
+        self._chime_left = 0
+        self._alarm_until = 0.0
+        stop_sound(self.cfg.get("chime_sound"))
+        if self.me.bubble_text and self.me.bubble_text == self._chime_bubble:
+            self.me.bubble_timer.stop()
+            self.me.clear_bubble()
+
+    def chime_text(self, hour):
+        fmt = str(self.cfg.get("chime_text") or DEFAULT_CONFIG["chime_text"])
+        return (fmt.replace("{오전오후}", "오전" if hour < 12 else "오후")
+                   .replace("{24시}", str(hour))
+                   .replace("{시}", str(hour % 12 or 12)))
+
+    def _edit_chime_text(self):
+        text, ok = QInputDialog.getText(
+            self, APP_NAME,
+            "정각 알림 말투를 입력하세요\n"
+            "{오전오후} → 오전/오후,  {시} → 1~12,  {24시} → 0~23\n"
+            "예) {오전오후} {시}시다곰!   /   벌써 {24시}시야~",
+            QLineEdit.EchoMode.Normal, self.cfg.get("chime_text", DEFAULT_CONFIG["chime_text"]))
+        text = text.strip()[:60]
+        if ok and text:
+            self.cfg["chime_text"] = text
+            save_config(self.cfg)
+            self.me.set_bubble(self.chime_text(datetime.datetime.now().hour), 3000)   # 미리보기
+
+    def _edit_poke_text(self):
+        text, ok = QInputDialog.getText(
+            self, APP_NAME, "친구를 콕 찌를 때 친구 화면에 뜰 문구 (20자까지)\n예) 툭!  /  일해라!  /  뭐해?",
+            QLineEdit.EchoMode.Normal, self.cfg.get("poke_text") or "콕!")
+        text = text.strip()[:20]
+        if ok and text:
+            self.cfg["poke_text"] = text
+            save_config(self.cfg)
+            self.me.set_bubble(text, 2500)      # 미리보기
+
+    def _chime_step(self):
+        if self._chime_left <= 0:
+            self.chime_timer.stop()
+            return
+        self._chime_left -= 1
+        self.sound(self.cfg.get("chime_sound"))
+
+    # ---- 친구 서버
+    def _start_net(self):
+        if not self.cfg.get("name"):
+            name, ok = QInputDialog.getText(self, APP_NAME, "친구들에게 보일 이름을 정해주세요",
+                                            QLineEdit.EchoMode.Normal, "")
+            self.cfg["name"] = (name.strip() if ok else "")[:20] or "익명"
+            save_config(self.cfg)
+        b64, ver = self.my_image_payload()
+        self.net.visible = bool(self.cfg.get("show_online", True))
+        sounds, sver = self.my_sounds_payload()
+        self.net.start(self.cfg["name"], self.cfg.get("code", ""), b64, ver, sounds, sver)
+        for interval, fn in ((20000, self.net.tick_inbox), (60000, self.net.tick_friends),
+                             (60000, self.net.heartbeat)):
+            t = QTimer(self)
+            t.timeout.connect(fn)
+            t.start(interval)
+
+    def _on_net_event(self, name, args):
+        if name == "auth":
+            uid, rt = args
+            self.cfg["uid"], self.cfg["refresh_token"] = uid, rt
+            save_config(self.cfg)
+        elif name == "ready":
+            _, code = args
+            if self.cfg.get("code") != code:
+                self.cfg["code"] = code
+                save_config(self.cfg)
+        elif name == "friends":
+            self._apply_friends(args[0])
+        elif name == "inbox":
+            self._handle_inbox(args[0])
+        elif name == "add_result":
+            ok, msg = args
+            self.me.set_bubble("친구 추가 완료!" if ok else msg, 3000)
+        elif name == "error":
+            where, msg = args
+            log(f"서버 오류({where}): {msg}")
+            if where == "add_friend":
+                self.me.set_bubble("친구 추가 실패 (gomrami.log 확인)", 3500)
+            elif where == "start" and not self._error_shown:
+                self._error_shown = True
+                self.me.set_bubble("친구 서버 연결 실패\n(gomrami.log 확인)", 5000)
+
+    def _apply_friends(self, data):
+        sizes_changed = False
+        for uid, info in data.items():
+            s = self.friends.get(uid)
+            if not s:
+                s = Sprite(self, self.default_pm, self.cfg["size"], uid=uid)
+                self.friends[uid] = s
+                sizes_changed = True
+            s.name = info["name"]
+            s.online = info["online"]
+            s.sounds = info.get("sounds") or {}
+            if s.image_ver != info["image_ver"]:
+                s.image_ver = info["image_ver"]
+                raw = b""
+                if info.get("image_b64"):
+                    try:
+                        raw = base64.b64decode(info["image_b64"])
+                    except Exception:
+                        raw = b""
+                done = False
+                if raw.startswith(b"GIF8"):
+                    done = s.set_movie(raw)
+                if not done:
+                    pm = QPixmap()
+                    if not raw or not pm.loadFromData(raw):
+                        pm = self.default_pm
+                    s.set_pixmap(pm)
+        for uid in list(self.friends):
+            if uid not in data:
+                self.friends.pop(uid).deleteLater()
+                sizes_changed = True
+        if sizes_changed:
+            self.relayout()
+        else:
+            self.place()
+        for uid in list(self._pending_hello):
+            if uid in self.friends:
+                self._pending_hello.discard(uid)
+                self.friends[uid].set_bubble("친구가 되었어요!", 4000, queue=True)
+
+    def _handle_inbox(self, msgs):
+        pokes = {}
+        unread_changed = False
+        poke_texts = {}
+        ring = None                  # 울릴 알림음 (소리를 켜 둔 친구가 하나라도 있으면)
+        for m in msgs:
+            t, f = m.get("type"), m.get("from")
+            if t == "friend":
+                self._pending_hello.add(f)
+                self.net.accept_friend(f)
+            elif t == "unfriend":
+                self.net.remove_friend(f, notify=False)
+            elif f in self.friends:
+                s = self.friends[f]
+                pref = self.fpref(f)
+                if t == "poke":
+                    pokes[f] = pokes.get(f, 0) + 1
+                    poke_texts[f] = str(m.get("text") or "콕!")[:20]
+                    if pref["sound"] and ring is None:
+                        ring = self.friend_sound(s, "poke")
+                elif t == "msg":
+                    text = str(m.get("text", ""))[:MSG_MAX]
+                    append_history(f, False, text)
+                    if f in self.chats and self.chats[f].isVisible():
+                        self.chats[f].refresh()
+                    else:                                # 대화창이 닫혀 있으면 안 읽은 메시지로
+                        self.cfg["unread"][f] = int(self.cfg["unread"].get(f, 0)) + 1
+                        self.cfg["last_unread"] = f
+                        save_config(self.cfg)
+                        unread_changed = True
+                    s.boing()
+                    s.set_bubble(text, int(pref["msg_time"]) * 1000, queue=True)
+                    if pref["sound"]:
+                        ring = self.friend_sound(s, "msg")
+                elif t == "hello":
+                    s.online = True
+                    self.update()
+                    self.net.tick_friends()
+                elif t == "bye":
+                    s.online = False
+                    self.update()
+        # 꺼져 있는 동안 쌓인 콕은 친구별로 한 번에 묶어서
+        for f, n in pokes.items():
+            t = poke_texts.get(f) or "콕!"
+            self.friends[f].set_bubble(t if n == 1 else f"{t} ×{n}", 2500, queue=True)
+        if pokes:
+            self.me.boing()
+        if ring:
+            self.sound(ring)
+        if unread_changed:
+            self.place()
+
+
+def main():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    ensure_default_sounds()
+    if hasattr(Qt, "HighDpiScaleFactorRoundingPolicy"):
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)
+    if bundled_path("icon.png"):
+        app.setWindowIcon(QIcon(bundled_path("icon.png")))      # 창·대화 상자 아이콘
+
+    # 중복 실행 방지
+    lock = QLockFile(LOCK_PATH)
+    lock.setStaleLockTime(0)      # 살아 있는 곰람이의 잠금은 오래돼도 유지 (꺼진 곰람이 잠금은 자동 해제)
+    if not lock.tryLock(200):
+        QMessageBox.information(None, APP_NAME, "곰람이가 이미 실행 중이에요.")
+        return 0
+
+    if sys.platform == "darwin":
+        mac_hide_dock_icon()
+    Win32.init()
+    cfg = load_config()
+    save_config(cfg)
+    preload_sound(cfg.get("chime_sound"))
+    preload_sound(cfg.get("click_sound"))
+    preload_sound(cfg.get("friend_click_sound"))
+    preload_sound(cfg.get("message_sound"))
+    w = Gomrami(cfg, load_firebase_config())
+    w.show()
+    w.relayout()
+    code = app.exec()
+    lock.unlock()
+    return code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        log(f"치명적 오류: {describe_error(e)}")
+        raise

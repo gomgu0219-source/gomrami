@@ -30,13 +30,13 @@ import urllib.request
 import wave
 from html import escape as html_escape
 
-from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QObject,
+from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QMimeData, QObject,
                             QPointF, QRect, QRectF, Qt, QTimer, QUrl, QVariantAnimation, Signal)
-from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QMovie,
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader, QMovie,
                            QPainter, QPainterPath, QPen, QPixmap, QRegion)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton,
-                               QSpinBox, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout,
+                               QSlider, QSpinBox, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout,
                                QMenu, QMessageBox, QToolTip, QWidget)
 
 try:
@@ -50,7 +50,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -70,7 +70,13 @@ ASSET_DIR = os.path.join(DATA_DIR, "assets")
 LOG_PATH = os.path.join(DATA_DIR, "gomrami.log")
 LOCK_PATH = os.path.join(DATA_DIR, "gomrami.lock")
 HISTORY_DIR = os.path.join(DATA_DIR, "history")
+CHAT_IMG_DIR = os.path.join(HISTORY_DIR, "images")   # 대화창에서 주고받은 그림
+STICKER_DIR = os.path.join(DATA_DIR, "stickers")     # 내가 만든 이모티콘
 MSG_MAX = 150
+IMG_B64_MAX = 380_000      # 한 번에 보낼 수 있는 그림 크기 (base64 글자 수)
+CHAT_IMG_SIDE = 640        # 보내는 사진의 긴 쪽 최대(px)
+STICKER_SIDE = 160         # 이모티콘 긴 쪽 최대(px)
+STICKER_MAX = 40
 BUBBLE_W = 240
 
 SIZES = (("작게", 56), ("보통", 80), ("크게", 110))
@@ -80,6 +86,7 @@ VOLUMES = (("작게", 0.35), ("보통", 0.7), ("크게", 1.0))
 TYPE_BOUNCES = (("끄기", 0.0), ("약하게", 0.08), ("보통", 0.14), ("세게", 0.22))
 SOUND_EXTS = (".wav", ".mp3", ".ogg", ".m4a", ".flac")
 FRIEND_SIZES = (("나와 같게", 0),) + SIZES
+FRIEND_GAP_MAX = 300      # 친구와 간격 최대(px)
 FRIEND_PREF_DEFAULT = {"size": 0, "msg_time": 30, "sound": True, "sound_mode": "friend", "custom_sound": ""}
 SOUND_SHARE_LIMIT = 200_000   # 이 크기 이하 소리만 친구에게 전달됨
 
@@ -89,6 +96,9 @@ DEFAULT_CONFIG = {
     "size": 80,
     "offsets": {},                    # 드래그로 정한 위치 (작업 표시줄 방향별)
     "offset_y": 0,                    # 작업 표시줄 선에서 띄울 거리(px). 음수면 살짝 겹침
+    "friend_gap": 8,                  # 내 곰람이와 친구 곰람이 사이 간격(px)
+    "seat_order": [],                 # 자리 순서 (왼쪽부터, 내 곰람이는 "me")
+    "stickers": [],                   # 내가 만든 이모티콘 파일 이름
     "screen": "",                     # 표시할 모니터 이름 (비우면 주 모니터)
     "chime_text": "{오전오후} {시}시예요!",
     "poke_text": "콕!",                # 친구를 찌를 때 친구 화면에 뜨는 문구   # 정각 알림 말투. {오전오후} {시} {24시} 사용 가능
@@ -187,11 +197,16 @@ def load_history(uid):
         return []
 
 
-def append_history(uid, mine, text):
-    """대화 기록 저장 (친구별 최근 1000개)"""
+def append_history(uid, mine, text, img=None, sticker=False):
+    """대화 기록 저장 (친구별 최근 1000개). img 는 CHAT_IMG_DIR 안 파일 이름"""
     try:
         h = load_history(uid)
-        h.append({"t": time.time(), "me": bool(mine), "text": text})
+        item = {"t": time.time(), "me": bool(mine), "text": text}
+        if img:
+            item["img"] = img
+            if sticker:
+                item["stk"] = True
+        h.append(item)
         os.makedirs(HISTORY_DIR, exist_ok=True)
         tmp = _history_path(uid) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -199,6 +214,74 @@ def append_history(uid, mine, text):
         os.replace(tmp, _history_path(uid))
     except Exception as e:
         log(f"대화 기록 저장 실패: {e}")
+
+
+def _has_transparency(img):
+    """그림에 투명한 부분이 있는지 (작게 줄여서 빠르게 확인)"""
+    if not img.hasAlphaChannel():
+        return False
+    try:
+        small = img.scaled(128, 128, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
+        a8 = small.convertToFormat(QImage.Format.Format_Alpha8)
+        raw = bytes(a8.constBits())[:a8.sizeInBytes()]
+        bpl, w = a8.bytesPerLine(), a8.width()
+        for y in range(a8.height()):
+            if raw[y * bpl:y * bpl + w].strip(b"\xff"):
+                return True
+        return False
+    except Exception:
+        return True                       # 확인이 안 되면 투명 배경을 지키는 쪽(PNG)으로
+
+
+def read_image(path):
+    """사진 방향(EXIF)까지 맞춰서 그림 읽기"""
+    r = QImageReader(path)
+    r.setAutoTransform(True)
+    return r.read()
+
+
+def encode_chat_image(img, side):
+    """QImage → (파일 내용, base64). 투명하면 PNG 그대로, 크기 제한에 들 때까지 줄임. 실패하면 None"""
+    if img is None or img.isNull():
+        return None
+    img = img.convertToFormat(QImage.Format.Format_ARGB32)
+    alpha = _has_transparency(img)
+    if not alpha:                         # 투명한 곳이 없으면 흰 배경으로 (JPG 저장용)
+        flat = QImage(img.size(), QImage.Format.Format_RGB32)
+        flat.fill(QColor("white"))
+        p = QPainter(flat)
+        p.drawImage(0, 0, img)
+        p.end()
+        img = flat
+    s = side
+    while s >= 48:
+        sc = img if max(img.width(), img.height()) <= s else img.scaled(
+            s, s, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        tries = (("PNG", -1),) if alpha else (("PNG", -1), ("JPG", 88), ("JPG", 75))
+        for fmt, q in tries:
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            sc.save(buf, fmt, q)
+            buf.close()
+            data = bytes(ba.data())
+            b64 = base64.b64encode(data).decode("ascii")
+            if data and len(b64) <= IMG_B64_MAX:
+                return data, b64
+        s = int(s * 0.75)
+    return None
+
+
+def save_chat_image(data):
+    """받거나 보낸 그림을 대화 그림 폴더에 저장하고 파일 이름을 돌려줌"""
+    ext = ".png" if data[:4] == b"\x89PNG" else ".jpg"
+    name = hashlib.sha1(data).hexdigest()[:20] + ext
+    os.makedirs(CHAT_IMG_DIR, exist_ok=True)
+    path = os.path.join(CHAT_IMG_DIR, name)
+    if not os.path.exists(path):
+        with open(path, "wb") as f:
+            f.write(data)
+    return name
 
 
 def load_firebase_config():
@@ -909,8 +992,8 @@ class FirebaseNet:
     def poke(self, fuid, text=None):
         self.submit(self._send, fuid, "poke", (text or "")[:20] or None)
 
-    def message(self, fuid, text):
-        self.submit(self._send, fuid, "msg", text[:MSG_MAX])
+    def message(self, fuid, text, img=None, sticker=False):
+        self.submit(self._send, fuid, "msg", (text or "")[:MSG_MAX] or None, None, img, sticker)
 
     def set_visible(self, visible):
         """친구에게 접속 중으로 보일지 (끄면 항상 오프라인으로 보임)"""
@@ -1119,10 +1202,14 @@ class FirebaseNet:
             self._send(fuid, "unfriend", None)
         self._refresh_friends()
 
-    def _send(self, fuid, typ, text, h=None):
+    def _send(self, fuid, typ, text, h=None, img=None, sticker=False):
         data = {"from": self.uid, "type": typ, "ts": {".sv": "timestamp"}}
         if text:
             data["text"] = text
+        if img:
+            data["img"] = img
+            if sticker:
+                data["stk"] = True
         self._db("POST", f"inbox/{fuid}", data, h=h)
 
 
@@ -1769,6 +1856,16 @@ class SettingsWindow(QWidget):
         f.addRow("콕 문구", self.poke_edit)
         self.online_ck = QCheckBox("친구에게 접속 중으로 보이기")
         f.addRow("", self.online_ck)
+        self.gap_sl = QSlider(Qt.Orientation.Horizontal)
+        self.gap_sl.setRange(0, FRIEND_GAP_MAX)
+        self.gap_sp = QSpinBox()
+        self.gap_sp.setRange(0, FRIEND_GAP_MAX)
+        self.gap_sp.setSuffix(" px")
+        self.gap_sl.valueChanged.connect(self.gap_sp.setValue)
+        self.gap_sp.valueChanged.connect(self.gap_sl.setValue)
+        self.gap_sp.valueChanged.connect(self._gap_changed)
+        f.addRow("친구와 간격", _row(self.gap_sl, self.gap_sp))
+        f.addRow("", _hint("움직이면 바로 화면에 보여요."))
         line = QFrame()
         line.setFrameShape(QFrame.Shape.HLine)
         f.addRow(line)
@@ -1842,6 +1939,7 @@ class SettingsWindow(QWidget):
             self.name_edit.setText(c.get("name", ""))
             self.poke_edit.setText(c.get("poke_text") or "콕!")
             self.online_ck.setChecked(bool(c.get("show_online", True)))
+            self.gap_sp.setValue(self.o.friend_gap())
             self.fedits = {}
             self.cur_uid = None
             self.friend_cb.blockSignals(True)
@@ -1939,6 +2037,11 @@ class SettingsWindow(QWidget):
             self.add_edit.clear()
 
     # ---------- 닫을 때 저장
+    def _gap_changed(self, v):
+        if v != self.o.friend_gap():
+            self.o.cfg["friend_gap"] = v
+            self.o.place()
+
     def apply(self):
         o, c = self.o, self.o.cfg
         relayout = False
@@ -2004,15 +2107,21 @@ class ChatWindow(QWidget):
                           font-family: 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji'; }
             QToolButton:hover { background: #e6dfd4; }
             QLabel#count { color: #9a8f82; }
+            QToolButton#stk { padding: 1px; }
+            QToolButton#add { font-size: 10pt; color: #7d6a5a; border: 1px dashed #b9ad9d; }
         """)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
         self.view = QTextBrowser()
         self.view.setOpenLinks(False)
+        self.view.anchorClicked.connect(self._anchor_clicked)
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self._view_menu)
         lay.addWidget(self.view, 1)
         self._stick = True              # 맨 아래를 보고 있으면 새 메시지가 와도 맨 아래 유지
         self._refreshing = False
+        self._settle_until = 0.0        # 창을 연 직후에는 스크롤 움직임 무시 (맨 아래 고정)
         sb = self.view.verticalScrollBar()
         sb.rangeChanged.connect(lambda *_: sb.setValue(sb.maximum()) if self._stick else None)
         sb.valueChanged.connect(self._on_scroll)
@@ -2020,6 +2129,10 @@ class ChatWindow(QWidget):
         self.grid.setSpacing(2)
         self._fill_emojis()
         lay.addLayout(self.grid)
+        self.sgrid = QGridLayout()      # 내가 만든 이모티콘
+        self.sgrid.setSpacing(2)
+        self._fill_stickers()
+        lay.addLayout(self.sgrid)
         row = QHBoxLayout()
         self.input = QLineEdit()
         self.input.setMaxLength(MSG_MAX)
@@ -2030,13 +2143,18 @@ class ChatWindow(QWidget):
         self.input.textChanged.connect(lambda t: self.count.setText(f"{len(t)}/{MSG_MAX}"))
         btn = QPushButton("보내기")
         btn.clicked.connect(self._send)
+        pic = QToolButton()
+        pic.setText("🖼️")
+        pic.setToolTip("사진·그림 보내기 (한 번에 1장, 투명 배경 그대로)")
+        pic.clicked.connect(self._send_picture)
+        row.addWidget(pic)
         row.addWidget(self.input, 1)
         row.addWidget(self.count)
         row.addWidget(btn)
         lay.addLayout(row)
 
     def _on_scroll(self, v):
-        if not self._refreshing:       # 내용을 다시 그리는 중의 움직임은 무시
+        if not self._refreshing and time.monotonic() >= self._settle_until:   # 다시 그리는 중·연 직후 움직임은 무시
             sb = self.view.verticalScrollBar()
             self._stick = v >= sb.maximum() - 4
 
@@ -2082,6 +2200,167 @@ class ChatWindow(QWidget):
         self.input.insert(e)
         self.input.setFocus()
 
+    # ---- 내가 만든 이모티콘
+    def _fill_stickers(self):
+        while self.sgrid.count():
+            item = self.sgrid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        names = [n for n in (self.owner.cfg.get("stickers") or [])
+                 if os.path.isfile(os.path.join(STICKER_DIR, n))]
+        cols = 9
+        for i, n in enumerate(names):
+            b = QToolButton()
+            b.setObjectName("stk")
+            b.setIcon(QIcon(os.path.join(STICKER_DIR, n)))
+            b.setIconSize(QPixmap(30, 30).size())
+            b.setFixedSize(36, 36)
+            b.setToolTip("누르면 바로 보내요 · 우클릭하면 삭제")
+            b.clicked.connect(lambda _=False, n=n: self._send_sticker(n))
+            b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda _p, n=n: self._sticker_menu(n))
+            self.sgrid.addWidget(b, i // cols, i % cols)
+        add = QToolButton()
+        add.setObjectName("add")
+        add.setText("＋ 이모티콘 만들기" if not names else "＋")
+        add.setToolTip("사진이나 그림으로 이모티콘 만들기")
+        add.clicked.connect(self._make_sticker)
+        n = len(names)
+        if names:
+            add.setFixedSize(36, 36)
+            self.sgrid.addWidget(add, n // cols, n % cols)
+        else:
+            self.sgrid.addWidget(add, 0, 0, 1, cols)
+
+    def _make_sticker(self):
+        names = list(self.owner.cfg.get("stickers") or [])
+        if len(names) >= STICKER_MAX:
+            QMessageBox.information(self, APP_NAME, f"이모티콘은 {STICKER_MAX}개까지예요. 안 쓰는 걸 우클릭해서 지워 주세요.")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "이모티콘으로 만들 사진·그림", os.path.expanduser("~"),
+                                              "이미지 (*.png *.jpg *.jpeg *.gif *.bmp *.webp)")
+        if not path:
+            return
+        r = encode_chat_image(read_image(path), STICKER_SIDE)
+        if not r:
+            QMessageBox.warning(self, APP_NAME, "이 파일은 그림으로 열 수 없어요.")
+            return
+        data = r[0]
+        name = hashlib.sha1(data).hexdigest()[:20] + (".png" if data[:4] == b"\x89PNG" else ".jpg")
+        os.makedirs(STICKER_DIR, exist_ok=True)
+        with open(os.path.join(STICKER_DIR, name), "wb") as f:
+            f.write(data)
+        if name not in names:
+            names.append(name)
+        self.owner.cfg["stickers"] = names
+        save_config(self.owner.cfg)
+        for w in self.owner.chats.values():
+            w._fill_stickers()
+
+    def _sticker_menu(self, name):
+        m = QMenu(self)
+        m.addAction("이 이모티콘 삭제").triggered.connect(lambda *_: self._delete_sticker(name))
+        m.exec(QCursor.pos())
+
+    def _delete_sticker(self, name):
+        self.owner.cfg["stickers"] = [n for n in (self.owner.cfg.get("stickers") or []) if n != name]
+        save_config(self.owner.cfg)
+        try:
+            os.remove(os.path.join(STICKER_DIR, name))
+        except OSError:
+            pass
+        for w in self.owner.chats.values():
+            w._fill_stickers()
+
+    def _send_sticker(self, name):
+        try:
+            with open(os.path.join(STICKER_DIR, name), "rb") as f:
+                data = f.read()
+        except OSError:
+            return
+        b64 = base64.b64encode(data).decode("ascii")
+        if len(b64) > IMG_B64_MAX:
+            return
+        self.owner.send_message(self.uid, "", data, b64, sticker=True)
+        self.input.setFocus()
+
+    # ---- 사진 보내기 / 받은 그림 복사·저장
+    def _send_picture(self):
+        path, _ = QFileDialog.getOpenFileName(self, "보낼 사진·그림 (1장)", os.path.expanduser("~"),
+                                              "이미지 (*.png *.jpg *.jpeg *.gif *.bmp *.webp)")
+        if not path:
+            return
+        r = encode_chat_image(read_image(path), CHAT_IMG_SIDE)
+        if not r:
+            QMessageBox.warning(self, APP_NAME, "이 파일은 그림으로 열 수 없어요.")
+            return
+        self.owner.send_message(self.uid, "", r[0], r[1])
+        self.input.setFocus()
+
+    @staticmethod
+    def _img_name(url):
+        t = url if isinstance(url, str) else url.toString()
+        if t.startswith("gimg:"):
+            n = os.path.basename(t[5:])
+            if os.path.isfile(os.path.join(CHAT_IMG_DIR, n)):
+                return n
+        return None
+
+    def _anchor_clicked(self, url):
+        n = self._img_name(url)
+        if n:
+            self._image_menu(n)
+
+    def _view_menu(self, _pos):
+        vp = self.view.viewport().mapFromGlobal(QCursor.pos())
+        n = self._img_name(self.view.anchorAt(vp))
+        if n:
+            self._image_menu(n)
+            return
+        m = self.view.createStandardContextMenu()
+        m.exec(QCursor.pos())
+
+    def _image_menu(self, name):
+        m = QMenu(self)
+        m.addAction("그림 복사").triggered.connect(lambda *_: self._copy_image(name))
+        m.addAction("그림 저장…").triggered.connect(lambda *_: self._save_image(name))
+        m.exec(QCursor.pos())
+
+    def _copy_image(self, name):
+        path = os.path.join(CHAT_IMG_DIR, name)
+        img = QImage(path)
+        if img.isNull():
+            return
+        md = QMimeData()
+        md.setImageData(img)
+        if name.endswith(".png"):                 # 투명 배경을 지원하는 프로그램용
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+                md.setData("image/png", QByteArray(data))
+                md.setData("PNG", QByteArray(data))
+            except OSError:
+                pass
+        QApplication.clipboard().setMimeData(md)
+        self.owner.me.set_bubble("그림을 복사했어요!", 2000)
+
+    def _save_image(self, name):
+        ext = os.path.splitext(name)[1]
+        base = os.path.join(os.path.expanduser("~"), "Pictures")
+        if not os.path.isdir(base):
+            base = os.path.expanduser("~")
+        default = os.path.join(base, datetime.datetime.now().strftime("곰람이_%Y%m%d_%H%M%S") + ext)
+        flt = "PNG 그림 (*.png)" if ext == ".png" else "JPG 그림 (*.jpg)"
+        path, _ = QFileDialog.getSaveFileName(self, "그림 저장", default, flt)
+        if not path:
+            return
+        if not path.lower().endswith(ext):
+            path += ext
+        try:
+            shutil.copyfile(os.path.join(CHAT_IMG_DIR, name), path)
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"저장하지 못했어요.\n{e}")
+
     def _send(self):
         text = self.input.text().strip()
         if text:
@@ -2103,28 +2382,55 @@ class ChatWindow(QWidget):
                 last_day = day
             text = html_escape(str(m.get("text", ""))).replace("\n", "<br>")
             hm = t.strftime("%H:%M")
-            if m.get("me"):
+            mine = bool(m.get("me"))
+            pic = self._img_html(m)
+            bubble = ""
+            if text:
+                bubble = (f'<table cellpadding="7" cellspacing="0" style="background-color:'
+                          f'{"#ffe08a" if mine else "#ece6dd"};"><tr><td>{text}</td></tr></table>')
+            if mine:
                 rows.append(
                     '<table width="100%" cellspacing="0"><tr><td align="right">'
                     f'<span style="color:#a39888; font-size:8pt;">{hm}</span>&nbsp;'
-                    '<table cellpadding="7" cellspacing="0" style="background-color:#ffe08a;">'
-                    f'<tr><td>{text}</td></tr></table></td></tr></table>')
+                    f'{pic}{bubble}</td></tr></table>')
             else:
                 rows.append(
                     '<table width="100%" cellspacing="0"><tr><td align="left">'
                     f'<span style="color:#7d6a5a; font-size:8pt;"><b>{html_escape(name)}</b></span><br>'
-                    '<table cellpadding="7" cellspacing="0" style="background-color:#ece6dd;">'
-                    f'<tr><td>{text}</td></tr></table>'
+                    f'{pic}{bubble}'
                     f'<span style="color:#a39888; font-size:8pt;">{hm}</span></td></tr></table>')
         if not rows:
             rows.append('<p align="center" style="color:#a39888;">아직 대화가 없어요. 첫 메시지를 보내 보세요!</p>')
         self._stick = True
+        self._settle_until = time.monotonic() + 1.0
         self._refreshing = True
         self.view.setHtml("".join(rows))
         sb = self.view.verticalScrollBar()
         sb.setValue(sb.maximum())
         self._refreshing = False
-        for ms in (0, 50, 200):        # 글자 배치가 끝난 뒤에도 맨 아래로
+        for ms in (0, 50, 200, 500, 900):        # 글자·그림 배치가 끝난 뒤에도 맨 아래로
+            QTimer.singleShot(ms, self._to_bottom)
+
+    def _img_html(self, m):
+        n = m.get("img")
+        if not n:
+            return ""
+        path = os.path.join(CHAT_IMG_DIR, os.path.basename(str(n)))
+        size = QImageReader(path).size()
+        if not size.isValid():
+            return '<span style="color:#a39888;">(그림을 찾을 수 없어요)</span><br>'
+        side = 110 if m.get("stk") else 220
+        w, h = size.width(), size.height()
+        k = min(1.0, side / max(w, h))
+        url = QUrl.fromLocalFile(path).toString()
+        return (f'<a href="gimg:{html_escape(os.path.basename(path))}">'
+                f'<img src="{html_escape(url)}" width="{max(1, int(w * k))}" height="{max(1, int(h * k))}"></a><br>')
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._stick = True                     # 창을 열면 항상 제일 최근 대화부터
+        self._settle_until = time.monotonic() + 1.0
+        for ms in (0, 50, 200, 500, 900):
             QTimer.singleShot(ms, self._to_bottom)
 
     def closeEvent(self, e):
@@ -2340,6 +2646,50 @@ class Gomrami(QWidget):
             s.set_size(self.size_of(s))
         self.place()
 
+    def seat_sequence(self, ltr=True):
+        """왼쪽부터 앉는 순서. 저장된 순서를 따르고, 새 친구는 내 곰람이 반대쪽 끝에"""
+        fr = sorted(self.friends.values(), key=lambda s: (s.name, s.uid))
+        by = {s.uid: s for s in fr}
+        seq = []
+        for k in self.cfg.get("seat_order") or []:
+            s = self.me if k == "me" else by.get(k)
+            if s is not None and s not in seq:
+                seq.append(s)
+        rest = [s for s in fr if s not in seq]
+        if self.me not in seq:
+            seq = [self.me] + seq if ltr else seq + [self.me]
+        return seq + rest if ltr else rest + seq
+
+    def _swap_seat(self, s, step):
+        seq = self.seat_sequence(self.anchor["ltr"] if self.anchor else True)
+        if s not in seq:
+            return
+        i = seq.index(s)
+        j = i + step
+        if 0 <= j < len(seq):
+            seq[i], seq[j] = seq[j], seq[i]
+            self.cfg["seat_order"] = ["me" if x is self.me else x.uid for x in seq]
+            save_config(self.cfg)
+            self.place()
+
+    def _add_seat_actions(self, m, s):
+        seq = self.seat_sequence(self.anchor["ltr"] if self.anchor else True)
+        if len(seq) < 2 or s not in seq:
+            return
+        i = seq.index(s)
+        a1 = m.addAction("◀ 왼쪽과 자리 바꾸기")
+        a1.setEnabled(i > 0)
+        a1.triggered.connect(lambda *_: self._swap_seat(s, -1))
+        a2 = m.addAction("오른쪽과 자리 바꾸기 ▶")
+        a2.setEnabled(i < len(seq) - 1)
+        a2.triggered.connect(lambda *_: self._swap_seat(s, 1))
+
+    def friend_gap(self):
+        try:
+            return max(0, min(FRIEND_GAP_MAX, int(self.cfg.get("friend_gap", self.GAP))))
+        except (TypeError, ValueError):
+            return self.GAP
+
     def place(self):
         a = self.compute_anchor()
         self.anchor = a
@@ -2347,7 +2697,12 @@ class Gomrami(QWidget):
         self.flipped = a["mode"] == "top"
         my = self.cfg["size"]
         friends = sorted(self.friends.values(), key=lambda s: (s.name, s.uid))
-        W = max(280, self.MARGIN * 2 + my + sum(s.size + self.GAP for s in friends))
+        gap = self.friend_gap()
+        seq = self.seat_sequence(a["ltr"])
+        i = seq.index(self.me)
+        left_w = sum(s.size + gap for s in seq[:i])
+        right_w = sum(gap + s.size for s in seq[i + 1:])
+        W = max(280, self.MARGIN * 2 + left_w + my + right_w)
         fm = QFontMetrics(self.bfont)
         need = max([0] + [fm.boundingRect(QRect(0, 0, BUBBLE_W, 4000), TEXT_FLAGS, b.bubble_text).height() + 34
                           for b in self.sprites() if b.bubble_text])
@@ -2356,9 +2711,9 @@ class Gomrami(QWidget):
         gx, gy, gw, gh = a["g"]
         cx = a["cx"]
         if a["ltr"]:
-            win_x = cx - my / 2 - self.MARGIN
+            win_x = cx - my / 2 - left_w - self.MARGIN
         else:
-            win_x = cx + my / 2 + self.MARGIN - W
+            win_x = cx + my / 2 + right_w + self.MARGIN - W
         win_x = int(round(max(gx, min(gx + gw - W, win_x))))
         oy = int(self.cfg.get("offset_y") or 0)
         win_y = int(round(a["line"] + oy)) if self.flipped else int(round(a["line"] - oy - H))
@@ -2368,18 +2723,10 @@ class Gomrami(QWidget):
                 return QRectF(x, 0, size, size * 1.3)
             return QRectF(x, H - size * 1.3, size, size * 1.3)
 
-        me_x = cx - my / 2 - win_x
-        self.me.slot = slot(me_x, my)
-        if a["ltr"]:
-            x = me_x + my + self.GAP
-            for s in friends:
-                s.slot = slot(x, s.size)
-                x += s.size + self.GAP
-        else:
-            x = me_x
-            for s in reversed(friends):
-                x -= self.GAP + s.size
-                s.slot = slot(x, s.size)
+        x = cx - my / 2 - left_w - win_x
+        for s in seq:                          # 왼쪽부터 자리 순서대로
+            s.slot = slot(x, s.size)
+            x += s.size + gap
         for s in self.sprites():
             if s.bubble_text:
                 self.layout_bubble(s)
@@ -2595,6 +2942,9 @@ class Gomrami(QWidget):
             if self.net:
                 code = self.cfg.get("code") or "(연결 중)"
                 m.addAction(f"내 친구 코드 복사: {code}").triggered.connect(lambda *_: self._copy_code())
+            if self.friends:
+                m.addSeparator()
+                self._add_seat_actions(m, s)
             m.addSeparator()
             m.addAction(f"{APP_NAME} 종료").triggered.connect(lambda *_: self._quit())
         else:
@@ -2603,6 +2953,8 @@ class Gomrami(QWidget):
             m.addSeparator()
             m.addAction("대화하기…").triggered.connect(lambda *_, s=s: self.open_chat(s))
             m.addAction("이 친구 설정…").triggered.connect(lambda *_, s=s: self.open_settings("friends", s.uid))
+            m.addSeparator()
+            self._add_seat_actions(m, s)
         m.exec(QCursor.pos())
 
     def _copy_code(self):
@@ -2685,14 +3037,22 @@ class Gomrami(QWidget):
         w.raise_()
         w.activateWindow()
 
-    def send_message(self, uid, text):
-        text = text.strip()[:MSG_MAX]
-        if not text or not self.net:
+    def send_message(self, uid, text, img_data=None, img_b64=None, sticker=False):
+        text = (text or "").strip()[:MSG_MAX]
+        if (not text and not img_b64) or not self.net:
             return
-        self.net.message(uid, text)
-        append_history(uid, True, text)
+        name = None
+        if img_b64:
+            try:
+                name = save_chat_image(img_data)
+            except OSError as e:
+                log(f"그림 저장 실패: {e}")
+                self.me.set_bubble("그림을 보내지 못했어요", 2500)
+                return
+        self.net.message(uid, text, img_b64, sticker)
+        append_history(uid, True, text, name, sticker)
         secs = int(self.fpref(uid)["msg_time"])
-        self.me.set_bubble(text, secs * 1000)           # 내가 보낸 말도 내 곰람이 위에
+        self.me.set_bubble(text or ("(이모티콘)" if sticker else "(사진)"), secs * 1000)   # 내가 보낸 말도 내 곰람이 위에
         if uid in self.chats:
             self.chats[uid].refresh()
 
@@ -3123,8 +3483,20 @@ class Gomrami(QWidget):
                     if pref["sound"] and ring is None:
                         ring = self.friend_sound(s, "poke")
                 elif t == "msg":
-                    text = str(m.get("text", ""))[:MSG_MAX]
-                    append_history(f, False, text)
+                    text = str(m.get("text") or "")[:MSG_MAX]
+                    stk = bool(m.get("stk"))
+                    img_name = None
+                    b64 = m.get("img")
+                    if isinstance(b64, str) and 0 < len(b64) <= IMG_B64_MAX + 4000:
+                        try:
+                            data = base64.b64decode(b64, validate=True)
+                            if not QImage.fromData(data).isNull():
+                                img_name = save_chat_image(data)
+                        except Exception as e:
+                            log(f"받은 그림 처리 실패: {e}")
+                    if not text and not img_name:
+                        continue
+                    append_history(f, False, text, img_name, stk)
                     if f in self.chats and self.chats[f].isVisible():
                         self.chats[f].refresh()
                     else:                                # 대화창이 닫혀 있으면 안 읽은 메시지로
@@ -3133,7 +3505,7 @@ class Gomrami(QWidget):
                         save_config(self.cfg)
                         unread_changed = True
                     s.boing()
-                    s.set_bubble(text, int(pref["msg_time"]) * 1000, queue=True)
+                    s.set_bubble(text or ("(이모티콘)" if stk else "(사진)"), int(pref["msg_time"]) * 1000, queue=True)
                     if pref["sound"]:
                         ring = self.friend_sound(s, "msg")
                 elif t == "hello":

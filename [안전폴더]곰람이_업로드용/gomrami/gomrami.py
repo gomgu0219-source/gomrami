@@ -37,7 +37,7 @@ from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockF
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader, QMovie,
                            QPainter, QPainterPath, QPen, QPixmap, QRegion)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
-                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
                                QSlider, QSpinBox, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout,
                                QMenu, QMessageBox, QToolTip, QWidget)
 
@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.12"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -2079,6 +2079,9 @@ class SettingsWindow(QWidget):
         self.o = owner
         self.setWindowTitle(f"{APP_NAME} 설정")
         self.resize(440, 560)
+        scr = QGuiApplication.primaryScreen()
+        if scr is not None:                # 화면이 작으면 창도 화면 안에 들어오게
+            self.resize(440, max(320, min(560, scr.availableGeometry().height() - 80)))
         self.setStyleSheet(STYLE + checkbox_style())
         self.fedits = {}            # 친구 uid -> 바꾼 설정 (닫을 때 저장)
         self.cur_uid = None
@@ -2104,8 +2107,12 @@ class SettingsWindow(QWidget):
         form.setContentsMargins(14, 14, 14, 14)
         form.setVerticalSpacing(10)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        page.setProperty("key", key)
-        self.tabs.addTab(page, name)
+        sc = QScrollArea()                 # 내용이 길어도 아래 '저장하고 닫기' 버튼이 항상 보이게
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.Shape.NoFrame)
+        sc.setWidget(page)
+        sc.setProperty("key", key)
+        self.tabs.addTab(sc, name)
         return form
 
     def _build_character(self):

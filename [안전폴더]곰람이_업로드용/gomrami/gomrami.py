@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.14"
+APP_VERSION = "1.0.15"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -1395,6 +1395,16 @@ class FirebaseNet:
         if self.ready:
             self.submit(self._db, "PUT", f"users/{self.uid}/profile/name", name)
 
+    def set_emoji(self, text):
+        """누르면 나오는 이모지를 친구들도 보게 올리기"""
+        if self.ready:
+            self.submit(self._upload_emoji, str(text or "")[:60])
+
+    def _upload_emoji(self, text):
+        self._db("PUT", f"users/{self.uid}/profile/emoji", text)
+        if self.visible:
+            self._announce("hello")
+
     def set_sounds(self, sounds, sound_ver):
         if self._start_args:
             self._start_args[4:6] = [sounds, sound_ver]
@@ -1585,7 +1595,9 @@ class FirebaseNet:
                 log(f"친구 소리 받기 실패: {describe_error(e)}")
                 fsounds = {}
             last = prof.get("last_seen") or 0
+            em = prof.get("emoji")
             result[fuid] = {
+                "emoji": str(em)[:60] if isinstance(em, str) else None,   # None = 예전 버전 친구
                 "sounds": fsounds,
                 "name": str(prof.get("name") or "?")[:20],
                 "online": isinstance(last, (int, float)) and now - last < self.ONLINE_MS,
@@ -2578,6 +2590,7 @@ class SettingsWindow(QWidget):
         if o.net:
             o.net.set_image(*o.my_image_payload())
             o.net.set_sounds(*o.my_sounds_payload())
+            o.net.set_emoji(o.cfg.get("click_emoji", ""))
         self.reload()
         self._fill_presets(name)
         o.me.set_bubble(f"'{name}' 불러왔어요!", 2500)
@@ -2623,7 +2636,10 @@ class SettingsWindow(QWidget):
             c["screen"] = self.screen_cb.currentData()
             relayout = True
         c["type_bounce"] = self.kb_cb.currentData()
-        c["click_emoji"] = " ".join(self.emoji_edit.text().split())[:60]
+        new_emoji = " ".join(self.emoji_edit.text().split())[:60]
+        if new_emoji != c.get("click_emoji") and o.net:
+            o.net.set_emoji(new_emoji)
+        c["click_emoji"] = new_emoji
         c["breathe"] = self.breathe_ck.isChecked()
         o.update()
         o._apply_type_bounce()
@@ -3072,7 +3088,8 @@ class Gomrami(QWidget):
         self.updater = Updater()
         self.updater.found.connect(self._on_update_found)
         self.updater.none.connect(lambda msg: self.me.set_bubble(msg, 3500))
-        self.updater.failed.connect(lambda msg: self.me.set_bubble("업데이트를 받지 못했어요", 3500))
+        self.updater.failed.connect(lambda msg: log(f"업데이트 받기 실패: {msg}"))
+        self._update_path = None
         self.updater.downloaded.connect(self._on_update_downloaded)
         QTimer.singleShot(15000, self._auto_check_update)
         self.update_timer = QTimer(self)
@@ -3380,7 +3397,9 @@ class Gomrami(QWidget):
 
     # ---- 누르면 튀어나오는 이모지
     def spawn_emoji(self, s):
-        items = str(self.cfg.get("click_emoji", "") or "").split()
+        own = getattr(s, "click_emoji", None)          # 친구 곰람이는 친구가 정한 이모지
+        src = own if (s is not self.me and own is not None) else self.cfg.get("click_emoji", "")
+        items = str(src or "").split()
         if not items:
             return
         ir = s.image_rect()
@@ -3658,31 +3677,30 @@ class Gomrami(QWidget):
             self.updater.check()
 
     def _on_update_found(self, ver, url, notes, page):
-        if ver in self._declined:
+        """새 버전이 있으면 묻지 않고 조용히 받아서 바꿈"""
+        if ver in self._declined or not Updater.can_replace_self():
             return
-        text = f"새 버전 {ver}이(가) 나왔어요. (지금 {APP_VERSION})"
-        if notes.strip():
-            text += f"\n\n{notes.strip()}"
-        if Updater.can_replace_self():
-            text += "\n\n지금 업데이트할까요? 곰람이가 잠깐 꺼졌다가 다시 켜져요."
-        else:
-            text += "\n\n다운로드 페이지를 열까요?"
-        r = QMessageBox.question(None, f"{APP_NAME} 업데이트", text)
-        if r != QMessageBox.StandardButton.Yes:
-            self._declined.add(ver)
-            return
-        if Updater.can_replace_self():
-            self.me.set_bubble("업데이트 받는 중…", 0)
-            self.updater.download(url)
-        elif page:
-            QDesktopServices.openUrl(QUrl(page))
+        self._declined.add(ver)                     # 같은 버전을 두 번 받지 않게
+        self.updater.download(url)
 
     def _on_update_downloaded(self, path):
+        self._update_path = path
+        self._apply_update_when_idle()
+
+    def _apply_update_when_idle(self):
+        """대화창·설정 창을 쓰는 중이면 닫을 때까지 기다렸다가 바꿈"""
+        if not self._update_path:
+            return
+        busy = any(w.isVisible() for w in self.chats.values()) or \
+            (self.settings_win is not None and self.settings_win.isVisible()) or self.alarm_active()
+        if busy:
+            QTimer.singleShot(60000, self._apply_update_when_idle)
+            return
+        path, self._update_path = self._update_path, None
         try:
             Updater.replace_and_restart(path)
         except Exception as e:
             log(f"업데이트 적용 실패: {e}")
-            self.me.set_bubble("업데이트를 적용하지 못했어요", 3500)
             return
         self._quit()
 
@@ -4081,6 +4099,7 @@ class Gomrami(QWidget):
             if self.cfg.get("code") != code:
                 self.cfg["code"] = code
                 save_config(self.cfg)
+            self.net.set_emoji(self.cfg.get("click_emoji", ""))
         elif name == "friends":
             self._apply_friends(args[0])
         elif name == "inbox":
@@ -4108,6 +4127,7 @@ class Gomrami(QWidget):
             s.name = info["name"]
             s.online = info["online"]
             s.sounds = info.get("sounds") or {}
+            s.click_emoji = info.get("emoji")
             if s.image_ver != info["image_ver"]:
                 s.image_ver = info["image_ver"]
                 raw = b""

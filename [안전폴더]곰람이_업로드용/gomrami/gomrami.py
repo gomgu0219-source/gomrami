@@ -50,7 +50,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -488,6 +488,123 @@ def autostart_id():
     """폴더마다 다른 이름으로 등록 → 곰람이를 여러 폴더에 두면 모두 자동 실행됨"""
     folder = os.path.normcase(os.path.abspath(APP_DIR))
     return f"{APP_ID}_{hashlib.md5(folder.encode('utf-8')).hexdigest()[:8]}"
+
+
+def _homes_path():
+    return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_ID, "homes.json")
+
+
+def remember_home():
+    """이 곰람이 exe 위치를 기록 → 새로 받은 파일이 예전 설정을 찾을 수 있게"""
+    if not (getattr(sys, "frozen", False) and sys.platform == "win32"):
+        return
+    try:
+        p = _homes_path()
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                homes = [h for h in json.load(f) if isinstance(h, str)]
+        except Exception:
+            homes = []
+        me = os.path.abspath(sys.executable)
+        homes = [me] + [h for h in homes if os.path.normcase(h) != os.path.normcase(me)]
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(homes[:20], f, ensure_ascii=False)
+    except Exception as e:
+        log(f"위치 기록 실패: {e}")
+
+
+def find_installs():
+    """설정(config.json)이 있는 다른 곰람이 exe 목록 (자동 실행 등록 + 위치 기록에서 찾음)"""
+    found = []
+    try:
+        with open(_homes_path(), "r", encoding="utf-8") as f:
+            found += [h for h in json.load(f) if isinstance(h, str)]
+    except Exception:
+        pass
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run")
+        try:
+            i = 0
+            while True:
+                try:
+                    name, val, _ = winreg.EnumValue(key, i)
+                except OSError:
+                    break
+                i += 1
+                if str(name).startswith(APP_ID) and isinstance(val, str):
+                    m = re.match(r'\s*"([^"]+)"', val)
+                    found.append(m.group(1) if m else val.strip())
+        finally:
+            winreg.CloseKey(key)
+    except Exception:
+        pass
+    here = os.path.normcase(os.path.abspath(APP_DIR))
+    out, seen = [], set()
+    for exe in found:
+        exe = os.path.abspath(exe)
+        d = os.path.dirname(exe)
+        k = os.path.normcase(exe)
+        if k in seen or os.path.normcase(d) == here or not exe.lower().endswith(".exe"):
+            continue
+        seen.add(k)
+        if os.path.isfile(exe) and os.path.isfile(os.path.join(d, "config.json")):
+            out.append(exe)
+    out.sort(key=lambda e: os.path.getmtime(os.path.join(os.path.dirname(e), "config.json")), reverse=True)
+    return out
+
+
+def adopt_existing_install():
+    """새로 받은 exe를 처음 켰을 때: 예전 곰람이를 찾으면 그 자리에 새 exe를 넣고 설정 그대로 실행.
+    True 를 돌려주면 지금 실행은 여기서 끝냄"""
+    if not (getattr(sys, "frozen", False) and sys.platform == "win32") or "--updated" in sys.argv:
+        return False
+    if os.path.exists(CONFIG_PATH):            # 이 폴더에 이미 설정이 있으면 그대로 사용
+        return False
+    cands = find_installs()
+    if not cands:
+        return False
+    new_one = "새 곰람이로 따로 시작 (설정 없이)"
+    if len(cands) == 1:
+        r = QMessageBox.question(None, APP_NAME,
+                                 f"쓰던 곰람이를 찾았어요.\n{os.path.dirname(cands[0])}\n\n"
+                                 "설정·친구·대화 기록을 그대로 두고 이 새 파일로 바꿀까요?\n"
+                                 "(아니요를 누르면 새 곰람이로 따로 시작해요)")
+        if r != QMessageBox.StandardButton.Yes:
+            return False
+        target = cands[0]
+    else:
+        items = [os.path.dirname(c) for c in cands] + [new_one]
+        item, ok = QInputDialog.getItem(None, APP_NAME, "어느 곰람이를 이 새 파일로 바꿀까요?\n(설정·친구·대화 기록은 그대로예요)",
+                                        items, 0, False)
+        if not ok or item == new_one:
+            return False
+        target = cands[items.index(item)]
+    tdir = os.path.dirname(target)
+    lk = QLockFile(os.path.join(tdir, "gomrami.lock"))
+    lk.setStaleLockTime(0)
+    if not lk.tryLock(300):
+        QMessageBox.information(None, APP_NAME, "쓰던 곰람이가 아직 켜져 있어요.\n"
+                                "곰람이를 우클릭 → 종료한 다음, 이 파일을 다시 실행해 주세요.")
+        return True
+    lk.unlock()
+    try:
+        tmp = os.path.join(tdir, f".{APP_ID}_new.exe")
+        shutil.copyfile(sys.executable, tmp)
+        os.replace(tmp, target)
+    except OSError as e:
+        QMessageBox.warning(None, APP_NAME, f"파일을 바꾸지 못했어요.\n{e}")
+        return True
+    flags = 0x00000008 | 0x00000200            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen([target, "--updated"], creationflags=flags | 0x01000000, close_fds=True, cwd=tdir)
+    except OSError:
+        try:
+            subprocess.Popen(["explorer.exe", target], close_fds=True, cwd=tdir)
+        except OSError:
+            subprocess.Popen([target, "--updated"], creationflags=flags, close_fds=True, cwd=tdir)
+    return True
 
 
 def set_autostart(enable):
@@ -3549,8 +3666,6 @@ class Gomrami(QWidget):
 
 
 def main():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    ensure_default_sounds()
     if hasattr(Qt, "HighDpiScaleFactorRoundingPolicy"):
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
@@ -3558,6 +3673,11 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     if bundled_path("icon.png"):
         app.setWindowIcon(QIcon(bundled_path("icon.png")))      # 창·대화 상자 아이콘
+
+    if adopt_existing_install():          # 새로 받은 파일이면 쓰던 곰람이 자리로 옮겨서 실행
+        return 0
+    os.makedirs(DATA_DIR, exist_ok=True)
+    ensure_default_sounds()
 
     # 중복 실행 방지
     lock = QLockFile(LOCK_PATH)
@@ -3570,6 +3690,7 @@ def main():
     if getattr(sys, "frozen", False):
         Updater.cleanup_old()
         QTimer.singleShot(5000, Updater.cleanup_old)
+    remember_home()
 
     if sys.platform == "darwin":
         mac_hide_dock_icon()

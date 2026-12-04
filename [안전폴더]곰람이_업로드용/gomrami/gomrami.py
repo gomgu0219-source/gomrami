@@ -50,7 +50,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -557,6 +557,15 @@ def find_installs():
     return out
 
 
+def fresh_env():
+    """새 곰람이 exe를 켤 때 쓸 환경 변수. 지금 곰람이의 임시 폴더 정보를 물려주면
+    새 곰람이가 그 폴더를 같이 쓰다가, 지금 곰람이가 꺼질 때 폴더가 지워져서 고장 남"""
+    env = {k: v for k, v in os.environ.items()
+           if not (k.upper().startswith("_MEI") or k.upper().startswith("_PYI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def adopt_existing_install():
     """새로 받은 exe를 처음 켰을 때: 예전 곰람이를 찾으면 그 자리에 새 exe를 넣고 설정 그대로 실행.
     True 를 돌려주면 지금 실행은 여기서 끝냄"""
@@ -600,12 +609,13 @@ def adopt_existing_install():
         return True
     flags = 0x00000008 | 0x00000200            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     try:
-        subprocess.Popen([target, "--updated"], creationflags=flags | 0x01000000, close_fds=True, cwd=tdir)
+        subprocess.Popen([target, "--updated"], creationflags=flags | 0x01000000, close_fds=True, cwd=tdir,
+                         env=fresh_env())
     except OSError:
         try:
-            subprocess.Popen(["explorer.exe", target], close_fds=True, cwd=tdir)
+            subprocess.Popen(["explorer.exe", target], close_fds=True, cwd=tdir, env=fresh_env())
         except OSError:
-            subprocess.Popen([target, "--updated"], creationflags=flags, close_fds=True, cwd=tdir)
+            subprocess.Popen([target, "--updated"], creationflags=flags, close_fds=True, cwd=tdir, env=fresh_env())
     return True
 
 
@@ -1435,12 +1445,13 @@ class Updater(QObject):
         args = [cur, "--updated"]
         base = 0x00000008 | 0x00000200            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         try:
-            subprocess.Popen(args, creationflags=base | 0x01000000, close_fds=True, cwd=APP_DIR)   # + 작업 묶음에서 빠져나오기
+            subprocess.Popen(args, creationflags=base | 0x01000000, close_fds=True, cwd=APP_DIR,
+                             env=fresh_env())   # + 작업 묶음에서 빠져나오기
         except OSError:
             try:
-                subprocess.Popen(["explorer.exe", cur], close_fds=True, cwd=APP_DIR)
+                subprocess.Popen(["explorer.exe", cur], close_fds=True, cwd=APP_DIR, env=fresh_env())
             except OSError:
-                subprocess.Popen(args, creationflags=base, close_fds=True, cwd=APP_DIR)
+                subprocess.Popen(args, creationflags=base, close_fds=True, cwd=APP_DIR, env=fresh_env())
 
 
 # ---------------------------------------------------------------- 위치 계산

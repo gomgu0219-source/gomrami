@@ -50,7 +50,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -1287,20 +1287,41 @@ class Updater(QObject):
         return sys.platform == "win32" and getattr(sys, "frozen", False)
 
     @staticmethod
+    def old_path():
+        return os.path.join(APP_DIR, f".{APP_ID}_old.exe")
+
+    @staticmethod
+    def cleanup_old():
+        """지난 업데이트에서 비켜 둔 예전 exe 지우기"""
+        try:
+            if os.path.exists(Updater.old_path()):
+                os.remove(Updater.old_path())
+        except OSError:
+            pass
+
+    @staticmethod
     def replace_and_restart(new_path):
-        """곰람이가 꺼진 뒤 새 exe로 바꾸고 다시 켜는 작업을 PowerShell에 맡김"""
+        """실행 중인 exe는 이름만 바꿀 수 있으니: 지금 exe를 옆으로 비키고 → 새 exe를 그 자리에 → 새 exe 실행"""
         cur = sys.executable
-        q = lambda p: p.replace("'", "''")
-        script = (f"$cur = '{q(cur)}'; $new = '{q(new_path)}';"
-                  "Start-Sleep -Seconds 2;"
-                  "for ($i = 0; $i -lt 30; $i++) {"
-                  " try { Move-Item -LiteralPath $new -Destination $cur -Force -ErrorAction Stop; break }"
-                  " catch { Start-Sleep -Seconds 1 } };"
-                  "Start-Process -FilePath $cur")
-        enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-        flags = 0x08000000 | 0x00000008            # CREATE_NO_WINDOW | DETACHED_PROCESS
-        subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                          "-EncodedCommand", enc], creationflags=flags, close_fds=True)
+        old = Updater.old_path()
+        Updater.cleanup_old()
+        if os.path.exists(old):
+            old = os.path.join(APP_DIR, f".{APP_ID}_old_{int(time.time())}.exe")
+        os.replace(cur, old)
+        try:
+            os.replace(new_path, cur)
+        except OSError:
+            os.replace(old, cur)                  # 실패하면 원래대로
+            raise
+        args = [cur, "--updated"]
+        base = 0x00000008 | 0x00000200            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen(args, creationflags=base | 0x01000000, close_fds=True, cwd=APP_DIR)   # + 작업 묶음에서 빠져나오기
+        except OSError:
+            try:
+                subprocess.Popen(["explorer.exe", cur], close_fds=True, cwd=APP_DIR)
+            except OSError:
+                subprocess.Popen(args, creationflags=base, close_fds=True, cwd=APP_DIR)
 
 
 # ---------------------------------------------------------------- 위치 계산
@@ -3541,9 +3562,14 @@ def main():
     # 중복 실행 방지
     lock = QLockFile(LOCK_PATH)
     lock.setStaleLockTime(0)      # 살아 있는 곰람이의 잠금은 오래돼도 유지 (꺼진 곰람이 잠금은 자동 해제)
-    if not lock.tryLock(200):
-        QMessageBox.information(None, APP_NAME, "곰람이가 이미 실행 중이에요.")
+    wait_ms = 20000 if "--updated" in sys.argv else 200   # 업데이트 직후엔 예전 곰람이가 꺼질 때까지 기다림
+    if not lock.tryLock(wait_ms):
+        if "--updated" not in sys.argv:
+            QMessageBox.information(None, APP_NAME, "곰람이가 이미 실행 중이에요.")
         return 0
+    if getattr(sys, "frozen", False):
+        Updater.cleanup_old()
+        QTimer.singleShot(5000, Updater.cleanup_old)
 
     if sys.platform == "darwin":
         mac_hide_dock_icon()

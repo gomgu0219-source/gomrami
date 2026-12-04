@@ -50,7 +50,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -111,6 +111,7 @@ DEFAULT_CONFIG = {
     "friend_prefs": {},               # 친구별 설정: 크기, 메시지 표시 시간, 알림 소리
     "volume": 0.7,
     "click_emoji": "❤️",               # 캐릭터를 누르면 튀어나오는 이모지 (띄어쓰기로 여러 개, 비우면 끔)
+    "breathe": True,                  # 가만히 있을 때 말랑말랑 숨쉬기
     "type_bounce": 0.14,              # 키보드 칠 때 도잉도잉 세기 (0 = 끔)
     "autostart": True,
     "show_online": True,              # 친구에게 접속 중으로 보이기
@@ -1704,7 +1705,7 @@ class Sprite(QObject):
 
     def paint(self, p):
         dw, dh = self.draw_size()
-        sq = max(-0.35, min(0.3, self.squash))
+        sq = max(-0.35, min(0.3, self.squash + self.w.breath(self)))
         w, h = dw * (1 + sq * 0.6), dh * (1 - sq)
         cx = self.slot.center().x()
         src = QRectF(0, 0, self.scaled.width(), self.scaled.height())
@@ -1934,6 +1935,8 @@ class SettingsWindow(QWidget):
         self.emoji_edit.setPlaceholderText("예: ❤️ 💕 ✨")
         f.addRow("누르면 나오는 이모지", self.emoji_edit)
         f.addRow("", _hint("띄어쓰기로 여러 개 넣으면 섞여서 나와요. 비우면 안 나와요."))
+        self.breathe_ck = QCheckBox("가만히 있을 때 말랑말랑 숨쉬기")
+        f.addRow("", self.breathe_ck)
         self.screen_cb = QComboBox()
         f.addRow("표시할 모니터", self.screen_cb)
         rp = QPushButton("위치 초기화")
@@ -2066,6 +2069,7 @@ class SettingsWindow(QWidget):
         self._set_cb(self.size_cb, c["size"])
         self._set_cb(self.kb_cb, float(c.get("type_bounce", 0.14)))
         self.emoji_edit.setText(c.get("click_emoji", DEFAULT_CONFIG["click_emoji"]) or "")
+        self.breathe_ck.setChecked(bool(c.get("breathe", True)))
         self.screen_cb.clear()
         primary = QGuiApplication.primaryScreen()
         for i, sc in enumerate(QGuiApplication.screens(), 1):
@@ -2198,6 +2202,8 @@ class SettingsWindow(QWidget):
             relayout = True
         c["type_bounce"] = self.kb_cb.currentData()
         c["click_emoji"] = " ".join(self.emoji_edit.text().split())[:60]
+        c["breathe"] = self.breathe_ck.isChecked()
+        o.update()
         o._apply_type_bounce()
         text = self.chime_text.text().strip()
         c["chime_text"] = text or DEFAULT_CONFIG["chime_text"]
@@ -2632,6 +2638,10 @@ class Gomrami(QWidget):
         self.ptimer = QTimer(self)
         self.ptimer.setInterval(16)
         self.ptimer.timeout.connect(self._tick_particles)
+        self.btimer = QTimer(self)  # 숨쉬기 움직임
+        self.btimer.setInterval(40)
+        self.btimer.timeout.connect(self._breath_tick)
+        self.btimer.start()
         self.efont = QFont()
         self.efont.setFamilies(["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "sans-serif"])
         self.chats = {}             # 친구 uid -> 대화창
@@ -2929,6 +2939,22 @@ class Gomrami(QWidget):
         x = min(ir.right() - d * 0.4, self.width() - d - 1)
         y = (ir.bottom() - d * 0.6) if self.flipped else (ir.top() - d * 0.4)
         return QRectF(x, max(1.0, y), d, d)
+
+    # ---- 가만히 있을 때 숨쉬기
+    BREATH_PERIOD = 3.2         # 한 번 숨쉬는 데 걸리는 초
+    BREATH_AMOUNT = 0.03        # 얼마나 납작해졌다 늘어나는지
+
+    def breath(self, s):
+        if not self.cfg.get("breathe", True):
+            return 0.0
+        key = s.uid or "me"
+        phase = (int(hashlib.md5(key.encode("utf-8")).hexdigest()[:4], 16) % 1000) / 1000 * 2 * math.pi
+        t = time.monotonic() * 2 * math.pi / self.BREATH_PERIOD + phase
+        return self.BREATH_AMOUNT * (0.5 + 0.5 * math.sin(t))
+
+    def _breath_tick(self):
+        if self.cfg.get("breathe", True) and self.isVisible():
+            self.update()
 
     # ---- 누르면 튀어나오는 이모지
     def spawn_emoji(self, s):

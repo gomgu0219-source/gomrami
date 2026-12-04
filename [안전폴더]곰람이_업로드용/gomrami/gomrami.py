@@ -50,7 +50,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -110,6 +110,7 @@ DEFAULT_CONFIG = {
     "send_msg_sound": "",             # 내가 보낸 메시지가 친구에게 들리는 소리 (비우면 친구 쪽 기본 소리)
     "friend_prefs": {},               # 친구별 설정: 크기, 메시지 표시 시간, 알림 소리
     "volume": 0.7,
+    "click_emoji": "❤️",               # 캐릭터를 누르면 튀어나오는 이모지 (띄어쓰기로 여러 개, 비우면 끔)
     "type_bounce": 0.14,              # 키보드 칠 때 도잉도잉 세기 (0 = 끔)
     "autostart": True,
     "show_online": True,              # 친구에게 접속 중으로 보이기
@@ -1928,6 +1929,11 @@ class SettingsWindow(QWidget):
         if sys.platform != "win32":
             self.kb_cb.setEnabled(False)
         f.addRow("키보드 칠 때 도잉도잉", self.kb_cb)
+        self.emoji_edit = QLineEdit()
+        self.emoji_edit.setMaxLength(60)
+        self.emoji_edit.setPlaceholderText("예: ❤️ 💕 ✨")
+        f.addRow("누르면 나오는 이모지", self.emoji_edit)
+        f.addRow("", _hint("띄어쓰기로 여러 개 넣으면 섞여서 나와요. 비우면 안 나와요."))
         self.screen_cb = QComboBox()
         f.addRow("표시할 모니터", self.screen_cb)
         rp = QPushButton("위치 초기화")
@@ -2059,6 +2065,7 @@ class SettingsWindow(QWidget):
         self._refresh_preview()
         self._set_cb(self.size_cb, c["size"])
         self._set_cb(self.kb_cb, float(c.get("type_bounce", 0.14)))
+        self.emoji_edit.setText(c.get("click_emoji", DEFAULT_CONFIG["click_emoji"]) or "")
         self.screen_cb.clear()
         primary = QGuiApplication.primaryScreen()
         for i, sc in enumerate(QGuiApplication.screens(), 1):
@@ -2190,6 +2197,7 @@ class SettingsWindow(QWidget):
             c["screen"] = self.screen_cb.currentData()
             relayout = True
         c["type_bounce"] = self.kb_cb.currentData()
+        c["click_emoji"] = " ".join(self.emoji_edit.text().split())[:60]
         o._apply_type_bounce()
         text = self.chime_text.text().strip()
         c["chime_text"] = text or DEFAULT_CONFIG["chime_text"]
@@ -2620,6 +2628,12 @@ class Gomrami(QWidget):
         self._alarm_until = 0.0
         self._chime_bubble = None
         self._error_shown = False
+        self.particles = []         # 누르면 튀어나오는 이모지
+        self.ptimer = QTimer(self)
+        self.ptimer.setInterval(16)
+        self.ptimer.timeout.connect(self._tick_particles)
+        self.efont = QFont()
+        self.efont.setFamilies(["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "sans-serif"])
         self.chats = {}             # 친구 uid -> 대화창
         self.settings_win = None
         self._declined = set()
@@ -2916,9 +2930,75 @@ class Gomrami(QWidget):
         y = (ir.bottom() - d * 0.6) if self.flipped else (ir.top() - d * 0.4)
         return QRectF(x, max(1.0, y), d, d)
 
+    # ---- 누르면 튀어나오는 이모지
+    def spawn_emoji(self, s):
+        items = str(self.cfg.get("click_emoji", "") or "").split()
+        if not items:
+            return
+        ir = s.image_rect()
+        px = int(max(14, min(34, s.size * 0.3)))
+        up = -1 if not self.flipped else 1
+        y0 = ir.top() + ir.height() * 0.25 if not self.flipped else ir.bottom() - ir.height() * 0.25
+        now = time.monotonic()
+        for _ in range(random.randint(2, 4)):
+            self.particles.append({
+                "text": random.choice(items), "px": px,
+                "x": ir.center().x() + random.uniform(-ir.width() * 0.25, ir.width() * 0.25),
+                "y": y0, "vx": random.uniform(-25, 25), "vy": up * random.uniform(70, 120),
+                "t0": now + random.uniform(0, 0.15), "life": random.uniform(0.9, 1.3),
+                "rot": random.uniform(-15, 15)})
+        del self.particles[:-40]
+        if not self.ptimer.isActive():
+            self._last_tick = now
+            self.ptimer.start()
+
+    def _tick_particles(self):
+        now = time.monotonic()
+        dt = min(0.05, now - getattr(self, "_last_tick", now))
+        self._last_tick = now
+        alive = []
+        for q in self.particles:
+            age = now - q["t0"]
+            if age >= q["life"]:
+                continue
+            if age > 0:
+                q["x"] += q["vx"] * dt
+                q["y"] += q["vy"] * dt
+            alive.append(q)
+        self.particles = alive
+        if not alive:
+            self.ptimer.stop()
+        self.update_mask()
+        self.update()
+
+    def _particle_rect(self, q):
+        h = q["px"] * 1.4
+        return QRectF(q["x"] - h / 2, q["y"] - h / 2, h, h)
+
+    def _paint_particles(self, p):
+        now = time.monotonic()
+        for q in self.particles:
+            age = now - q["t0"]
+            if age < 0:
+                continue
+            k = age / q["life"]
+            p.save()
+            p.setOpacity(max(0.0, 1.0 - k * k))
+            f = QFont(self.efont)
+            f.setPixelSize(max(6, int(q["px"] * (0.7 + 0.5 * min(1.0, k * 4)))))
+            p.setFont(f)
+            r = self._particle_rect(q)
+            p.translate(r.center())
+            p.rotate(q["rot"])
+            p.translate(-r.center())
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter.value, q["text"])
+            p.restore()
+
     def update_mask(self):
         """투명한 부분은 클릭이 바탕화면으로 통과하도록 마스크 설정"""
         reg = QRegion()
+        for q in getattr(self, "particles", []):
+            reg = reg.united(QRegion(self._particle_rect(q).toAlignedRect()))
         br = self.badge_rect()
         if br is not None:
             reg = reg.united(QRegion(br.toAlignedRect().adjusted(-2, -2, 2, 2)))
@@ -2971,6 +3051,7 @@ class Gomrami(QWidget):
                 p.drawPath(s.bubble_path)
                 p.setPen(QColor(20, 20, 20))
                 p.drawText(s.bubble_text_rect, TEXT_FLAGS, s.bubble_text)
+        self._paint_particles(p)
         br = self.badge_rect()
         if br is not None:              # 안 읽은 메시지 수
             n = self.unread_total()
@@ -3059,6 +3140,7 @@ class Gomrami(QWidget):
             save_config(self.cfg)
             return
         s.release()
+        self.spawn_emoji(s)
         if s is self.me and self.alarm_active():      # 알람이 울리는 중이면 누르면 꺼짐
             self.stop_alarm()
             return

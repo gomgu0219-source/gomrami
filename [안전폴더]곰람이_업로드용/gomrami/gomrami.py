@@ -51,7 +51,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -2100,6 +2100,7 @@ class SettingsWindow(QWidget):
         self.gap_sl = QSlider(Qt.Orientation.Horizontal)
         self.gap_sl.setRange(0, FRIEND_GAP_MAX)
         self.gap_sp = QSpinBox()
+        self.gap_sp.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)   # 화살표 버튼이 깨져 보여서 숨김
         self.gap_sp.setRange(0, FRIEND_GAP_MAX)
         self.gap_sp.setSuffix(" px")
         self.gap_sl.valueChanged.connect(self.gap_sp.setValue)
@@ -2121,6 +2122,7 @@ class SettingsWindow(QWidget):
             self.f_size.addItem(label, v)
         f.addRow("크기", self.f_size)
         self.f_time = QSpinBox()
+        self.f_time.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.f_time.setRange(0, 3600)
         self.f_time.setSuffix(" 초")
         self.f_time.setSpecialValueText("누를 때까지")

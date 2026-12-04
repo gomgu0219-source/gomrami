@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.12"
+APP_VERSION = "1.0.13"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -602,6 +602,36 @@ def _emoji_image(text, font):
 
 
 _NOTDEF = []               # 글꼴에 없는 글자를 그렸을 때 나오는 네모 그림
+_RAQM = []
+
+
+def _pil_has_raqm():
+    if not _RAQM:
+        try:
+            from PIL import features
+            _RAQM.append(bool(features.check("raqm")))
+        except Exception:
+            _RAQM.append(False)
+    return _RAQM[0]
+
+
+def _qt_emoji_pixmap(text, px=96):
+    """여러 글자를 이어 붙인 이모지(🐈‍⬛ 같은)는 Windows 글꼴 엔진으로 그려야 한 개로 합쳐짐"""
+    f = QFont()
+    f.setFamilies(["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"])
+    f.setPixelSize(px)
+    fm = QFontMetrics(f)
+    w = max(1, fm.horizontalAdvance(text)) + 8
+    h = fm.height() + 8
+    img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+    p.setFont(f)
+    p.drawText(4, 4 + fm.ascent(), text)
+    p.end()
+    pm = QPixmap.fromImage(img)
+    return None if pm.isNull() else pm
 
 
 def emoji_pixmap(text):
@@ -610,6 +640,15 @@ def emoji_pixmap(text):
         return _EMOJI_CACHE[text]
     pm = None
     font = _emoji_font()
+    if "\u200d" in text and not _pil_has_raqm():      # 이어 붙인 이모지는 Qt로
+        try:
+            pm = _qt_emoji_pixmap(text)
+        except Exception as e:
+            log(f"이모지 그리기 실패(Qt): {e}")
+            pm = None
+        if pm is not None:
+            _EMOJI_CACHE[text] = pm
+            return pm
     if font is not None:
         try:
             if not _NOTDEF:

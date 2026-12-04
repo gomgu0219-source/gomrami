@@ -13,6 +13,7 @@ import copy
 import datetime
 import hashlib
 import io
+import unicodedata
 import http.client
 import json
 import math
@@ -32,11 +33,11 @@ import wave
 from html import escape as html_escape
 
 from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QMimeData, QObject,
-                            QPointF, QRect, QRectF, Qt, QTimer, QUrl, QVariantAnimation, Signal)
+                            QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader, QMovie,
                            QPainter, QPainterPath, QPen, QPixmap, QRegion)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
-                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
                                QSlider, QSpinBox, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout,
                                QMenu, QMessageBox, QToolTip, QWidget)
 
@@ -51,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -588,21 +589,36 @@ def _emoji_font():
     return _EMOJI_FONT[0]
 
 
+def _emoji_image(text, font):
+    from PIL import Image, ImageDraw
+    d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    bb = d.textbbox((0, 0), text, font=font, embedded_color=True)
+    w, h = bb[2] - bb[0], bb[3] - bb[1]
+    if w <= 0 or h <= 0:
+        return None
+    img = Image.new("RGBA", (w + 4, h + 4), (0, 0, 0, 0))
+    ImageDraw.Draw(img).text((2 - bb[0], 2 - bb[1]), text, font=font, embedded_color=True)
+    return img
+
+
+_NOTDEF = []               # 글꼴에 없는 글자를 그렸을 때 나오는 네모 그림
+
+
 def emoji_pixmap(text):
-    """이모지를 컬러 그림으로 (Qt 글자 그리기에서 네모로 나오는 문제를 피함). 실패하면 None"""
+    """이모지를 컬러 그림으로 (Qt 글자 그리기에서 네모로 나오는 문제를 피함). 글꼴에 없거나 실패하면 None"""
     if text in _EMOJI_CACHE:
         return _EMOJI_CACHE[text]
     pm = None
     font = _emoji_font()
     if font is not None:
         try:
-            from PIL import Image, ImageDraw
-            d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-            bb = d.textbbox((0, 0), text, font=font, embedded_color=True)
-            w, h = bb[2] - bb[0], bb[3] - bb[1]
-            if w > 0 and h > 0:
-                img = Image.new("RGBA", (w + 4, h + 4), (0, 0, 0, 0))
-                ImageDraw.Draw(img).text((2 - bb[0], 2 - bb[1]), text, font=font, embedded_color=True)
+            if not _NOTDEF:
+                nd = _emoji_image("\U0010FFFD", font)
+                _NOTDEF.append((nd.size, nd.tobytes()) if nd is not None else None)
+            img = _emoji_image(text, font)
+            if img is not None and _NOTDEF[0] is not None and (img.size, img.tobytes()) == _NOTDEF[0]:
+                img = None                      # 글꼴에 없는 이모지
+            if img is not None:
                 if img.getbbox():
                     buf = io.BytesIO()
                     img.save(buf, "PNG")
@@ -614,6 +630,101 @@ def emoji_pixmap(text):
             pm = None
     _EMOJI_CACHE[text] = pm
     return pm
+
+
+# ---- 이모지 고르기 창 (Windows 이모지 패널로 넣으면 일부 이모지가 빠지는 문제를 피함)
+EMOJI_FAVORITES = ("❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 🩷 🩵 🩶 💕 💖 💗 💓 💞 💘 ✨ ⭐ 🌟 💫 🎉 🎶 👍 👏 🙏 😊 😂 🥰 😍 😘 😭 🥺 😎 😴 "
+                   "🐈 🐈‍⬛ 🐕 🐶 🐱 🐻 🐻‍❄️ 🐰 🐹 🐥 🐧 🐾 🌸 🌷 🍀 🌈 ☕ 🍚 🍓 🍰 🔥 ❤️‍🔥 ❤️‍🩹 💤 🫶 🦴").split()
+EMOJI_GROUPS = (
+    ("표정·사람", ((0x1F600, 0x1F64F), (0x1F910, 0x1F92F), (0x1F970, 0x1F97F), (0x1F9D0, 0x1F9DF),
+                (0x1F440, 0x1F487), (0x1F90C, 0x1F90F), (0x1F930, 0x1F94F), (0x1FAE0, 0x1FAFF), (0x1F9B0, 0x1F9BF))),
+    ("동물·자연", ((0x1F400, 0x1F43F), (0x1F980, 0x1F9AF), (0x1F330, 0x1F343), (0x1FAB0, 0x1FABF),
+                (0x1F300, 0x1F32F), (0x1FA90, 0x1FAAF))),
+    ("음식", ((0x1F344, 0x1F37F), (0x1F950, 0x1F96F), (0x1F9C0, 0x1F9CF), (0x1FAD0, 0x1FADF))),
+    ("활동·물건", ((0x1F380, 0x1F3FA), (0x1F4A0, 0x1F4FF), (0x1F500, 0x1F5FF), (0x1F680, 0x1F6FF),
+                (0x1FA70, 0x1FA8F), (0x1F3FC, 0x1F3FF))),
+    ("하트·기호", ((0x1F488, 0x1F49F), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x2300, 0x23FF))),
+)
+_EMOJI_LIST = []
+
+
+def emoji_catalog():
+    """[(분류 이름, [이모지…])] — 분류마다 유니코드 이모지 전부 (글꼴에 없는 건 그릴 때 숨김)"""
+    if _EMOJI_LIST:
+        return _EMOJI_LIST
+    _EMOJI_LIST.append(("자주 쓰는", list(EMOJI_FAVORITES)))
+    for name, ranges in EMOJI_GROUPS:
+        items = []
+        for a, b in ranges:
+            for cp in range(a, b + 1):
+                if 0x1F3FB <= cp <= 0x1F3FF:      # 피부색 조각은 빼기
+                    continue
+                ch = chr(cp)
+                if unicodedata.category(ch) != "So" or not unicodedata.name(ch, ""):
+                    continue
+                items.append(ch + "\ufe0f" if cp < 0x10000 else ch)
+        _EMOJI_LIST.append((name, items))
+    return _EMOJI_LIST
+
+
+class EmojiPicker(QWidget):
+    """이모지를 그림으로 보여주고, 누르면 picked 신호로 알려줌"""
+    picked = Signal(str)
+
+    def __init__(self, parent=None, title="이모지 고르기"):
+        super().__init__(parent, Qt.WindowType.Window)
+        self.setWindowTitle(title)
+        self.resize(420, 380)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.addWidget(_hint("누르면 바로 들어가요. 여러 개 골라도 돼요."))
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs, 1)
+        self.lists = []
+        self.pending = []
+        for name, items in emoji_catalog():
+            lw = QListWidget()
+            lw.setViewMode(QListWidget.ViewMode.IconMode)
+            lw.setIconSize(QSize(28, 28))
+            lw.setGridSize(QSize(38, 38))
+            lw.setResizeMode(QListWidget.ResizeMode.Adjust)
+            lw.setMovement(QListWidget.Movement.Static)
+            lw.setUniformItemSizes(True)
+            lw.itemClicked.connect(lambda it: self.picked.emit(it.data(Qt.ItemDataRole.UserRole)))
+            for e in items:
+                it = QListWidgetItem()
+                it.setData(Qt.ItemDataRole.UserRole, e)
+                it.setToolTip(" ".join(unicodedata.name(c, "").lower() for c in e if unicodedata.name(c, "")))
+                it.setSizeHint(QSize(36, 36))
+                lw.addItem(it)
+            self.tabs.addTab(lw, name)
+            self.lists.append(lw)
+        self.timer = QTimer(self)
+        self.timer.setInterval(10)
+        self.timer.timeout.connect(self._fill)
+        self.tabs.currentChanged.connect(lambda *_: self.timer.start())
+        self.timer.start()
+
+    def _fill(self):
+        """그림은 조금씩 나눠서 그림 (지금 보이는 분류부터)"""
+        order = [self.tabs.currentIndex()] + [i for i in range(len(self.lists)) if i != self.tabs.currentIndex()]
+        done = 0
+        for i in order:
+            lw = self.lists[i]
+            for row in range(lw.count()):
+                it = lw.item(row)
+                if it.data(Qt.ItemDataRole.UserRole + 1):
+                    continue
+                it.setData(Qt.ItemDataRole.UserRole + 1, True)
+                pm = emoji_pixmap(it.data(Qt.ItemDataRole.UserRole))
+                if pm is None:
+                    it.setHidden(True)            # 이 컴퓨터 글꼴에 없는 이모지
+                else:
+                    it.setIcon(QIcon(pm))
+                done += 1
+                if done >= 25:
+                    return
+        self.timer.stop()
 
 
 def emoji_row_pixmap(items, px=22):
@@ -2026,7 +2137,10 @@ class SettingsWindow(QWidget):
         self.emoji_prev = QLabel()
         self.emoji_prev.setMinimumHeight(24)
         self.emoji_edit.textChanged.connect(self._emoji_preview)
-        f.addRow("누르면 나오는 이모지", self.emoji_edit)
+        pick = QPushButton("고르기…")
+        pick.setObjectName("light")
+        pick.clicked.connect(self._pick_click_emoji)
+        f.addRow("누르면 나오는 이모지", _row(self.emoji_edit, pick))
         f.addRow("미리보기", self.emoji_prev)
         f.addRow("", _hint("띄어쓰기로 여러 개 넣으면 섞여서 나와요. 비우면 안 나와요."))
         self.breathe_ck = QCheckBox("가만히 있을 때 말랑말랑 숨쉬기")
@@ -2282,6 +2396,14 @@ class SettingsWindow(QWidget):
             self.add_edit.clear()
 
     # ---------- 닫을 때 저장
+    def _pick_click_emoji(self):
+        if getattr(self, "_picker", None) is None:
+            self._picker = EmojiPicker(self, "누르면 나오는 이모지 고르기")
+            self._picker.picked.connect(lambda e: self.emoji_edit.setText((self.emoji_edit.text().strip() + " " + e).strip()))
+        self._picker.show()
+        self._picker.raise_()
+        self._picker.activateWindow()
+
     def _emoji_preview(self, text):
         pm = emoji_row_pixmap(text.split())
         if pm is not None:

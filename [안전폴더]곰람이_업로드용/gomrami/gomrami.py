@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.13"
+APP_VERSION = "1.0.14"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -74,6 +74,9 @@ LOCK_PATH = os.path.join(DATA_DIR, "gomrami.lock")
 HISTORY_DIR = os.path.join(DATA_DIR, "history")
 CHAT_IMG_DIR = os.path.join(HISTORY_DIR, "images")   # 대화창에서 주고받은 그림
 STICKER_DIR = os.path.join(DATA_DIR, "stickers")     # 내가 만든 이모티콘
+PRESET_DIR = os.path.join(DATA_DIR, "presets")       # 저장해 둔 캐릭터 (그림·소리·설정 묶음)
+PRESET_FILE_KEYS = ("image", "chime_sound", "click_sound", "message_sound", "send_msg_sound", "friend_click_sound")
+PRESET_VALUE_KEYS = ("size", "chime_text", "chime_count", "volume", "click_emoji", "breathe", "type_bounce", "poke_text")
 MSG_MAX = 150
 IMG_B64_MAX = 380_000      # 한 번에 보낼 수 있는 그림 크기 (base64 글자 수)
 CHAT_IMG_SIDE = 640        # 보내는 사진의 긴 쪽 최대(px)
@@ -782,6 +785,74 @@ def emoji_row_pixmap(items, px=22):
         x += p.width() + 4
     pa.end()
     return out
+
+
+def _preset_folder(name):
+    safe = re.sub(r'[\\/:*?"<>|]', "_", name).strip(" .") or "캐릭터"
+    return os.path.join(PRESET_DIR, safe)
+
+
+def list_presets():
+    try:
+        names = []
+        for d in sorted(os.listdir(PRESET_DIR)):
+            p = os.path.join(PRESET_DIR, d, "preset.json")
+            if os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        names.append((json.load(f).get("name") or d, d))
+                except Exception:
+                    continue
+        return names
+    except OSError:
+        return []
+
+
+def save_preset(cfg, name):
+    """지금 그림·소리·알림 설정을 이름 붙여 저장 (파일도 같이 복사)"""
+    folder = _preset_folder(name)
+    tmp = folder + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    data = {"name": name, "files": {}, "values": {k: cfg.get(k) for k in PRESET_VALUE_KEYS}}
+    for k in PRESET_FILE_KEYS:
+        src = resolve_path(cfg.get(k))
+        if src and os.path.isfile(src):
+            fn = k + os.path.splitext(src)[1].lower()
+            shutil.copyfile(src, os.path.join(tmp, fn))
+            data["files"][k] = fn
+        else:
+            data["files"][k] = ""
+    with open(os.path.join(tmp, "preset.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    shutil.rmtree(folder, ignore_errors=True)
+    os.replace(tmp, folder)
+
+
+def load_preset_into(cfg, folder_name):
+    """저장한 캐릭터를 지금 설정으로 (파일은 assets 폴더로 복사)"""
+    folder = os.path.join(PRESET_DIR, folder_name)
+    with open(os.path.join(folder, "preset.json"), "r", encoding="utf-8") as f:
+        data = json.load(f)
+    os.makedirs(ASSET_DIR, exist_ok=True)
+    stamp = int(time.time())
+    for k in PRESET_FILE_KEYS:
+        fn = (data.get("files") or {}).get(k) or ""
+        src = os.path.join(folder, fn) if fn else ""
+        if not src or not os.path.isfile(src):
+            cfg[k] = DEFAULT_CONFIG.get(k, "")
+            continue
+        ext = os.path.splitext(fn)[1].lower()
+        if k == "image":
+            name = "my_character.gif" if ext == ".gif" else "my_character" + ext
+        else:
+            name = f"preset_{k}_{stamp}{ext}"
+        shutil.copyfile(src, os.path.join(ASSET_DIR, name))
+        cfg[k] = f"assets/{name}"
+    for k, v in (data.get("values") or {}).items():
+        if k in PRESET_VALUE_KEYS and v is not None:
+            cfg[k] = v
+    return data.get("name") or folder_name
 
 
 def fresh_env():
@@ -2165,6 +2236,18 @@ class SettingsWindow(QWidget):
         b2.clicked.connect(lambda: (self.o._reset_image(), self._refresh_preview()))
         f.addRow(self.preview, _row(b1, b2, "stretch"))
         f.addRow("", _hint("PNG(배경 투명 추천)나 GIF. 그림 맨 아래가 작업 표시줄 선에 닿아요."))
+        self.preset_cb = QComboBox()
+        self.preset_cb.setMinimumWidth(120)
+        pl, pd = QPushButton("불러오기"), QPushButton("삭제")
+        pl.setObjectName("light")
+        pd.setObjectName("light")
+        pl.clicked.connect(self._load_preset)
+        pd.clicked.connect(self._delete_preset)
+        f.addRow("저장한 캐릭터", _row(self.preset_cb, pl, pd))
+        ps = QPushButton("지금 캐릭터 저장…")
+        ps.clicked.connect(self._save_preset)
+        f.addRow("", _row(ps, "stretch"))
+        f.addRow("", _hint("그림·소리·알림 횟수·음량·말투·이모지 같은 지금 설정을 통째로 저장해 두고 다시 불러올 수 있어요."))
         self.size_cb = QComboBox()
         for label, v in SIZES:
             self.size_cb.addItem(f"{label} ({v}px)", v)
@@ -2322,6 +2405,7 @@ class SettingsWindow(QWidget):
     def reload(self):
         c = self.o.cfg
         self._refresh_preview()
+        self._fill_presets()
         self._set_cb(self.size_cb, c["size"])
         self._set_cb(self.kb_cb, float(c.get("type_bounce", 0.14)))
         self.emoji_edit.setText(c.get("click_emoji", DEFAULT_CONFIG["click_emoji"]) or "")
@@ -2442,6 +2526,73 @@ class SettingsWindow(QWidget):
             self.add_edit.clear()
 
     # ---------- 닫을 때 저장
+    # ---- 저장한 캐릭터
+    def _fill_presets(self, select=None):
+        self.preset_cb.clear()
+        for name, folder in list_presets():
+            self.preset_cb.addItem(name, folder)
+        if select is not None:
+            i = self.preset_cb.findText(select)
+            if i >= 0:
+                self.preset_cb.setCurrentIndex(i)
+        if self.preset_cb.count() == 0:
+            self.preset_cb.addItem("(아직 없어요)", None)
+
+    def _save_preset(self):
+        self.apply()                          # 화면에서 바꾼 값까지 포함해서 저장
+        cur = self.preset_cb.currentText() if self.preset_cb.currentData() else ""
+        name, ok = QInputDialog.getText(self, APP_NAME, "저장할 이름", QLineEdit.EchoMode.Normal, cur)
+        name = name.strip()[:30]
+        if not ok or not name:
+            return
+        if os.path.exists(os.path.join(_preset_folder(name), "preset.json")):
+            r = QMessageBox.question(self, APP_NAME, f"'{name}'이(가) 이미 있어요. 덮어쓸까요?")
+            if r != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            save_preset(self.o.cfg, name)
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"저장하지 못했어요.\n{e}")
+            return
+        self._fill_presets(name)
+        self.o.me.set_bubble(f"'{name}' 저장했어요!", 2500)
+
+    def _load_preset(self):
+        folder = self.preset_cb.currentData()
+        if not folder:
+            return
+        o = self.o
+        try:
+            name = load_preset_into(o.cfg, folder)
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"불러오지 못했어요.\n{e}")
+            return
+        o.stop_alarm()
+        save_config(o.cfg)
+        for k in ("chime_sound", "click_sound", "message_sound", "send_msg_sound", "friend_click_sound"):
+            if o.cfg.get(k):
+                preload_sound(o.cfg[k])
+        o._apply_type_bounce()
+        o.load_my_image()
+        o.relayout()
+        if o.net:
+            o.net.set_image(*o.my_image_payload())
+            o.net.set_sounds(*o.my_sounds_payload())
+        self.reload()
+        self._fill_presets(name)
+        o.me.set_bubble(f"'{name}' 불러왔어요!", 2500)
+
+    def _delete_preset(self):
+        folder = self.preset_cb.currentData()
+        if not folder:
+            return
+        name = self.preset_cb.currentText()
+        r = QMessageBox.question(self, APP_NAME, f"저장한 캐릭터 '{name}'을(를) 지울까요?")
+        if r != QMessageBox.StandardButton.Yes:
+            return
+        shutil.rmtree(os.path.join(PRESET_DIR, folder), ignore_errors=True)
+        self._fill_presets()
+
     def _pick_click_emoji(self):
         if getattr(self, "_picker", None) is None:
             self._picker = EmojiPicker(self, "누르면 나오는 이모지 고르기")

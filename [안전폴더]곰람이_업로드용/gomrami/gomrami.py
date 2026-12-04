@@ -50,7 +50,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -1822,7 +1822,7 @@ class KeyHook:
 
 
 STYLE = """
-    QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; font-size: 10pt; }
+    QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif; font-size: 10pt; }
     QTabWidget::pane { border: 1px solid #ddd6cc; border-radius: 8px; background: #fbf9f6; top: -1px; }
     QTabBar::tab { background: #e9e3da; padding: 7px 14px; border-top-left-radius: 8px; border-top-right-radius: 8px;
                    margin-right: 2px; }
@@ -1933,6 +1933,8 @@ class SettingsWindow(QWidget):
         self.emoji_edit = QLineEdit()
         self.emoji_edit.setMaxLength(60)
         self.emoji_edit.setPlaceholderText("예: ❤️ 💕 ✨")
+        self.emoji_edit.setStyleSheet("QLineEdit { font-family: 'Segoe UI Emoji', 'Apple Color Emoji', "
+                                      "'Noto Color Emoji', 'Malgun Gothic'; font-size: 12pt; }")
         f.addRow("누르면 나오는 이모지", self.emoji_edit)
         f.addRow("", _hint("띄어쓰기로 여러 개 넣으면 섞여서 나와요. 비우면 안 나와요."))
         self.breathe_ck = QCheckBox("가만히 있을 때 말랑말랑 숨쉬기")
@@ -2250,7 +2252,7 @@ class ChatWindow(QWidget):
         self.owner, self.uid = owner, uid
         self.resize(380, 520)
         self.setStyleSheet("""
-            QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; font-size: 10pt; }
+            QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif; font-size: 10pt; }
             QTextBrowser { background: #ffffff; border: 1px solid #ddd6cc; border-radius: 10px; padding: 6px; }
             QLineEdit { background: #ffffff; border: 1px solid #cfc6b8; border-radius: 8px; padding: 6px 8px; }
             QPushButton { background: #7d6a5a; color: white; border: none; border-radius: 8px; padding: 6px 14px; }

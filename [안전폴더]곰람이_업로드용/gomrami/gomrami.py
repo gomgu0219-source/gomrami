@@ -12,6 +12,7 @@ import base64
 import copy
 import datetime
 import hashlib
+import io
 import http.client
 import json
 import math
@@ -50,7 +51,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -554,6 +555,82 @@ def find_installs():
         if os.path.isfile(exe) and os.path.isfile(os.path.join(d, "config.json")):
             out.append(exe)
     out.sort(key=lambda e: os.path.getmtime(os.path.join(os.path.dirname(e), "config.json")), reverse=True)
+    return out
+
+
+_EMOJI_CACHE = {}
+_EMOJI_FONT = []           # [ImageFont] 또는 [None] (못 찾으면)
+
+
+def _emoji_font():
+    """Windows 컬러 이모지 글꼴(Segoe UI Emoji)을 Pillow로 열기"""
+    if not _EMOJI_FONT:
+        font = None
+        try:
+            from PIL import ImageFont
+            cands = [os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "seguiemj.ttf"),
+                     "/System/Library/Fonts/Apple Color Emoji.ttc",
+                     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"]
+            for fp in cands:
+                if not os.path.exists(fp):
+                    continue
+                for size in (96, 109, 160):          # 글꼴마다 쓸 수 있는 크기가 달라서 차례로 시도
+                    try:
+                        font = ImageFont.truetype(fp, size)
+                        break
+                    except Exception:
+                        continue
+                if font:
+                    break
+        except Exception as e:
+            log(f"이모지 글꼴 열기 실패: {e}")
+        _EMOJI_FONT.append(font)
+    return _EMOJI_FONT[0]
+
+
+def emoji_pixmap(text):
+    """이모지를 컬러 그림으로 (Qt 글자 그리기에서 네모로 나오는 문제를 피함). 실패하면 None"""
+    if text in _EMOJI_CACHE:
+        return _EMOJI_CACHE[text]
+    pm = None
+    font = _emoji_font()
+    if font is not None:
+        try:
+            from PIL import Image, ImageDraw
+            d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+            bb = d.textbbox((0, 0), text, font=font, embedded_color=True)
+            w, h = bb[2] - bb[0], bb[3] - bb[1]
+            if w > 0 and h > 0:
+                img = Image.new("RGBA", (w + 4, h + 4), (0, 0, 0, 0))
+                ImageDraw.Draw(img).text((2 - bb[0], 2 - bb[1]), text, font=font, embedded_color=True)
+                if img.getbbox():
+                    buf = io.BytesIO()
+                    img.save(buf, "PNG")
+                    pm = QPixmap()
+                    if not pm.loadFromData(buf.getvalue()):
+                        pm = None
+        except Exception as e:
+            log(f"이모지 그리기 실패: {e}")
+            pm = None
+    _EMOJI_CACHE[text] = pm
+    return pm
+
+
+def emoji_row_pixmap(items, px=22):
+    """이모지 여러 개를 한 줄 그림으로 (설정 미리보기)"""
+    pms = [emoji_pixmap(t) for t in items[:12]]
+    pms = [p.scaledToHeight(px, Qt.TransformationMode.SmoothTransformation) for p in pms if p is not None]
+    if not pms:
+        return None
+    w = sum(p.width() for p in pms) + 4 * (len(pms) - 1)
+    out = QPixmap(max(1, w), px)
+    out.fill(Qt.GlobalColor.transparent)
+    pa = QPainter(out)
+    x = 0
+    for p in pms:
+        pa.drawPixmap(x, 0, p)
+        x += p.width() + 4
+    pa.end()
     return out
 
 
@@ -1946,7 +2023,11 @@ class SettingsWindow(QWidget):
         self.emoji_edit.setPlaceholderText("예: ❤️ 💕 ✨")
         self.emoji_edit.setStyleSheet("QLineEdit { font-family: 'Segoe UI Emoji', 'Apple Color Emoji', "
                                       "'Noto Color Emoji', 'Malgun Gothic'; font-size: 12pt; }")
+        self.emoji_prev = QLabel()
+        self.emoji_prev.setMinimumHeight(24)
+        self.emoji_edit.textChanged.connect(self._emoji_preview)
         f.addRow("누르면 나오는 이모지", self.emoji_edit)
+        f.addRow("미리보기", self.emoji_prev)
         f.addRow("", _hint("띄어쓰기로 여러 개 넣으면 섞여서 나와요. 비우면 안 나와요."))
         self.breathe_ck = QCheckBox("가만히 있을 때 말랑말랑 숨쉬기")
         f.addRow("", self.breathe_ck)
@@ -2199,6 +2280,13 @@ class SettingsWindow(QWidget):
             self.add_edit.clear()
 
     # ---------- 닫을 때 저장
+    def _emoji_preview(self, text):
+        pm = emoji_row_pixmap(text.split())
+        if pm is not None:
+            self.emoji_prev.setPixmap(pm)
+        else:
+            self.emoji_prev.clear()
+
     def _gap_changed(self, v):
         if v != self.o.friend_gap():
             self.o.cfg["friend_gap"] = v
@@ -3023,14 +3111,21 @@ class Gomrami(QWidget):
             k = age / q["life"]
             p.save()
             p.setOpacity(max(0.0, 1.0 - k * k))
-            f = QFont(self.efont)
-            f.setPixelSize(max(6, int(q["px"] * (0.7 + 0.5 * min(1.0, k * 4)))))
-            p.setFont(f)
+            size = max(6.0, q["px"] * (0.7 + 0.5 * min(1.0, k * 4)))
             r = self._particle_rect(q)
             p.translate(r.center())
             p.rotate(q["rot"])
-            p.translate(-r.center())
-            p.drawText(r, Qt.AlignmentFlag.AlignCenter.value, q["text"])
+            pm = emoji_pixmap(q["text"])
+            if pm is not None:                  # 컬러 이모지 그림
+                sc = size / max(1, pm.height())
+                w, h = pm.width() * sc, pm.height() * sc
+                p.drawPixmap(QRectF(-w / 2, -h / 2, w, h), pm, QRectF(pm.rect()))
+            else:
+                f = QFont(self.efont)
+                f.setPixelSize(int(size))
+                p.setFont(f)
+                p.drawText(QRectF(-r.width() / 2, -r.height() / 2, r.width(), r.height()),
+                           Qt.AlignmentFlag.AlignCenter.value, q["text"])
             p.restore()
 
     def update_mask(self):

@@ -36,7 +36,7 @@ from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockF
                             QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader, QMovie,
                            QPainter, QPainterPath, QPen, QPixmap, QRegion)
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
                                QSlider, QSpinBox, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout,
                                QMenu, QMessageBox, QToolTip, QWidget)
@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.15"
+APP_VERSION = "1.0.16"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -76,7 +76,8 @@ CHAT_IMG_DIR = os.path.join(HISTORY_DIR, "images")   # 대화창에서 주고받
 STICKER_DIR = os.path.join(DATA_DIR, "stickers")     # 내가 만든 이모티콘
 PRESET_DIR = os.path.join(DATA_DIR, "presets")       # 저장해 둔 캐릭터 (그림·소리·설정 묶음)
 PRESET_FILE_KEYS = ("image", "chime_sound", "click_sound", "message_sound", "send_msg_sound", "friend_click_sound")
-PRESET_VALUE_KEYS = ("size", "chime_text", "chime_count", "volume", "click_emoji", "breathe", "type_bounce", "poke_text")
+PRESET_VALUE_KEYS = ("size", "chime_text", "chime_count", "volume", "click_emoji", "breathe", "type_bounce", "poke_text",
+                     "fur", "fur_color")
 MSG_MAX = 150
 IMG_B64_MAX = 380_000      # 한 번에 보낼 수 있는 그림 크기 (base64 글자 수)
 CHAT_IMG_SIDE = 640        # 보내는 사진의 긴 쪽 최대(px)
@@ -117,6 +118,8 @@ DEFAULT_CONFIG = {
     "volume": 0.7,
     "click_emoji": "❤️",               # 캐릭터를 누르면 튀어나오는 이모지 (띄어쓰기로 여러 개, 비우면 끔)
     "breathe": True,                  # 가만히 있을 때 말랑말랑 숨쉬기
+    "fur": True,                      # 누르면 털 날리기
+    "fur_color": "#c8a27a",           # 털 색
     "type_bounce": 0.14,              # 키보드 칠 때 도잉도잉 세기 (0 = 끔)
     "autostart": True,
     "show_online": True,              # 친구에게 접속 중으로 보이기
@@ -1400,6 +1403,16 @@ class FirebaseNet:
         if self.ready:
             self.submit(self._upload_emoji, str(text or "")[:60])
 
+    def set_fur(self, color):
+        """털 색을 친구들도 보게 올리기 (빈 값이면 털 안 날림)"""
+        if self.ready:
+            self.submit(self._upload_fur, str(color or "")[:9])
+
+    def _upload_fur(self, color):
+        self._db("PUT", f"users/{self.uid}/profile/fur", color)
+        if self.visible:
+            self._announce("hello")
+
     def _upload_emoji(self, text):
         self._db("PUT", f"users/{self.uid}/profile/emoji", text)
         if self.visible:
@@ -1596,7 +1609,9 @@ class FirebaseNet:
                 fsounds = {}
             last = prof.get("last_seen") or 0
             em = prof.get("emoji")
+            fur = prof.get("fur")
             result[fuid] = {
+                "fur": str(fur)[:9] if isinstance(fur, str) else None,
                 "emoji": str(em)[:60] if isinstance(em, str) else None,   # None = 예전 버전 친구
                 "sounds": fsounds,
                 "name": str(prof.get("name") or "?")[:20],
@@ -2286,6 +2301,13 @@ class SettingsWindow(QWidget):
         f.addRow("", _hint("띄어쓰기로 여러 개 넣으면 섞여서 나와요. 비우면 안 나와요."))
         self.breathe_ck = QCheckBox("가만히 있을 때 말랑말랑 숨쉬기")
         f.addRow("", self.breathe_ck)
+        self.fur_ck = QCheckBox("누르면 털 날리기")
+        self.fur_btn = QPushButton()
+        self.fur_btn.setObjectName("light")
+        self.fur_btn.setFixedWidth(110)
+        self.fur_btn.clicked.connect(self._pick_fur_color)
+        self._fur_color = DEFAULT_CONFIG["fur_color"]
+        f.addRow("", _row(self.fur_ck, self.fur_btn, "stretch"))
         self.screen_cb = QComboBox()
         f.addRow("표시할 모니터", self.screen_cb)
         rp = QPushButton("위치 초기화")
@@ -2422,6 +2444,8 @@ class SettingsWindow(QWidget):
         self._set_cb(self.kb_cb, float(c.get("type_bounce", 0.14)))
         self.emoji_edit.setText(c.get("click_emoji", DEFAULT_CONFIG["click_emoji"]) or "")
         self.breathe_ck.setChecked(bool(c.get("breathe", True)))
+        self.fur_ck.setChecked(bool(c.get("fur", True)))
+        self._set_fur_color(c.get("fur_color") or DEFAULT_CONFIG["fur_color"])
         self.screen_cb.clear()
         primary = QGuiApplication.primaryScreen()
         for i, sc in enumerate(QGuiApplication.screens(), 1):
@@ -2591,6 +2615,7 @@ class SettingsWindow(QWidget):
             o.net.set_image(*o.my_image_payload())
             o.net.set_sounds(*o.my_sounds_payload())
             o.net.set_emoji(o.cfg.get("click_emoji", ""))
+            o.net.set_fur(o.my_fur())
         self.reload()
         self._fill_presets(name)
         o.me.set_bubble(f"'{name}' 불러왔어요!", 2500)
@@ -2605,6 +2630,18 @@ class SettingsWindow(QWidget):
             return
         shutil.rmtree(os.path.join(PRESET_DIR, folder), ignore_errors=True)
         self._fill_presets()
+
+    def _set_fur_color(self, color):
+        self._fur_color = QColor(color).name() if QColor(color).isValid() else DEFAULT_CONFIG["fur_color"]
+        light = QColor(self._fur_color).lightness() > 140
+        self.fur_btn.setText("털 색 고르기")
+        self.fur_btn.setStyleSheet(f"QPushButton {{ background: {self._fur_color}; color: {'#3a2f25' if light else 'white'}; }}")
+
+    def _pick_fur_color(self):
+        col = QColorDialog.getColor(QColor(self._fur_color), self, "털 색 고르기")
+        if col.isValid():
+            self._set_fur_color(col.name())
+            self.fur_ck.setChecked(True)
 
     def _pick_click_emoji(self):
         if getattr(self, "_picker", None) is None:
@@ -2641,6 +2678,11 @@ class SettingsWindow(QWidget):
             o.net.set_emoji(new_emoji)
         c["click_emoji"] = new_emoji
         c["breathe"] = self.breathe_ck.isChecked()
+        old_fur = o.my_fur()
+        c["fur"] = self.fur_ck.isChecked()
+        c["fur_color"] = self._fur_color
+        if o.my_fur() != old_fur and o.net:
+            o.net.set_fur(o.my_fur())
         o.update()
         o._apply_type_bounce()
         text = self.chime_text.text().strip()
@@ -3396,7 +3438,39 @@ class Gomrami(QWidget):
             self.update()
 
     # ---- 누르면 튀어나오는 이모지
+    def my_fur(self):
+        """내 털 색 (털 날리기를 끄면 빈 값)"""
+        return (self.cfg.get("fur_color") or DEFAULT_CONFIG["fur_color"]) if self.cfg.get("fur", True) else ""
+
+    def spawn_fur(self, s):
+        own = getattr(s, "fur", None)                  # 친구 곰람이는 친구가 정한 털 색
+        color = own if (s is not self.me and own is not None) else self.my_fur()
+        base = QColor(color) if color else QColor()
+        if not base.isValid():
+            return
+        ir = s.image_rect()
+        now = time.monotonic()
+        for _ in range(random.randint(7, 11)):
+            ang = random.uniform(0, 2 * math.pi)
+            sp = random.uniform(60, 150)
+            c = QColor(base)
+            c = c.lighter(random.randint(100, 135)) if random.random() < 0.5 else c.darker(random.randint(100, 130))
+            self.particles.append({
+                "kind": "fur", "color": c, "px": random.uniform(7, 13),
+                "x": ir.center().x() + random.uniform(-ir.width() * 0.3, ir.width() * 0.3),
+                "y": ir.center().y() + random.uniform(-ir.height() * 0.25, ir.height() * 0.1),
+                "vx": math.cos(ang) * sp, "vy": math.sin(ang) * sp * 0.7 - 40,
+                "t0": now + random.uniform(0, 0.08), "life": random.uniform(1.1, 1.7),
+                "rot": random.uniform(0, 360), "vr": random.uniform(-220, 220),
+                "bend": random.uniform(-0.6, 0.6), "w": random.uniform(1.3, 2.2),
+                "sway": random.uniform(0, 2 * math.pi)})
+        del self.particles[:-60]
+        if not self.ptimer.isActive():
+            self._last_tick = now
+            self.ptimer.start()
+
     def spawn_emoji(self, s):
+        self.spawn_fur(s)
         own = getattr(s, "click_emoji", None)          # 친구 곰람이는 친구가 정한 이모지
         src = own if (s is not self.me and own is not None) else self.cfg.get("click_emoji", "")
         items = str(src or "").split()
@@ -3429,6 +3503,12 @@ class Gomrami(QWidget):
             if age >= q["life"]:
                 continue
             if age > 0:
+                if q.get("kind") == "fur":             # 털: 퍼졌다가 살랑살랑 떨어짐
+                    q["vx"] *= 0.94
+                    q["vy"] = q["vy"] * 0.94 + 90 * dt
+                    q["x"] += (q["vx"] + math.sin(age * 6 + q["sway"]) * 14) * dt
+                    q["rot"] += q["vr"] * dt
+                    q["vr"] *= 0.97
                 q["x"] += q["vx"] * dt
                 q["y"] += q["vy"] * dt
             alive.append(q)
@@ -3449,6 +3529,21 @@ class Gomrami(QWidget):
             if age < 0:
                 continue
             k = age / q["life"]
+            if q.get("kind") == "fur":
+                p.save()
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                p.setOpacity(max(0.0, 1.0 - k ** 3))
+                p.translate(q["x"], q["y"])
+                p.rotate(q["rot"])
+                L = q["px"]
+                path = QPainterPath(QPointF(-L / 2, 0))
+                path.quadTo(QPointF(0, L * q["bend"]), QPointF(L / 2, 0))
+                pen = QPen(q["color"], q["w"], Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(path)
+                p.restore()
+                continue
             p.save()
             p.setOpacity(max(0.0, 1.0 - k * k))
             size = max(6.0, q["px"] * (0.7 + 0.5 * min(1.0, k * 4)))
@@ -4100,6 +4195,7 @@ class Gomrami(QWidget):
                 self.cfg["code"] = code
                 save_config(self.cfg)
             self.net.set_emoji(self.cfg.get("click_emoji", ""))
+            self.net.set_fur(self.my_fur())
         elif name == "friends":
             self._apply_friends(args[0])
         elif name == "inbox":
@@ -4128,6 +4224,7 @@ class Gomrami(QWidget):
             s.online = info["online"]
             s.sounds = info.get("sounds") or {}
             s.click_emoji = info.get("emoji")
+            s.fur = info.get("fur")
             if s.image_ver != info["image_ver"]:
                 s.image_ver = info["image_ver"]
                 raw = b""

@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.17"
+APP_VERSION = "1.0.18"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -1751,6 +1751,7 @@ class Updater(QObject):
                 self.none.emit("업데이트 주소가 아직 설정되지 않았어요.")
             return
         self.busy = True
+        self.last_manual = manual
 
         def work():
             try:
@@ -3205,7 +3206,7 @@ class Gomrami(QWidget):
         self.updater = Updater()
         self.updater.found.connect(self._on_update_found)
         self.updater.none.connect(lambda msg: self.me.set_bubble(msg, 3500))
-        self.updater.failed.connect(lambda msg: log(f"업데이트 받기 실패: {msg}"))
+        self.updater.failed.connect(self._on_update_failed)
         self._update_path = None
         self.updater.downloaded.connect(self._on_update_downloaded)
         QTimer.singleShot(15000, self._auto_check_update)
@@ -3860,11 +3861,28 @@ class Gomrami(QWidget):
             self.updater.check()
 
     def _on_update_found(self, ver, url, notes, page):
-        """새 버전이 있으면 묻지 않고 조용히 받아서 바꿈"""
-        if ver in self._declined or not Updater.can_replace_self():
+        """새 버전이 있으면 묻지 않고 조용히 받아서 바꿈 ('지금 확인'을 눌렀을 때만 말풍선으로 알려줌)"""
+        manual = getattr(self.updater, "last_manual", False)
+        if not Updater.can_replace_self():
+            if manual:
+                self.me.set_bubble(f"새 버전 {ver}이(가) 있어요", 3500)
+            return
+        if manual:
+            self._update_now = True
+            self.me.set_bubble(f"새 버전 {ver} 받는 중… 곧 다시 켜져요", 0)
+        if ver in self._declined:                   # 이미 받는 중이거나 받아 둠
+            if manual and self._update_path:
+                self._apply_update_when_idle()
             return
         self._declined.add(ver)                     # 같은 버전을 두 번 받지 않게
         self.updater.download(url)
+
+    def _on_update_failed(self, msg):
+        log(f"업데이트 받기 실패: {msg}")
+        self._declined.clear()                      # 다음 확인 때 다시 받기
+        if getattr(self, "_update_now", False):
+            self._update_now = False
+            self.me.set_bubble("업데이트를 받지 못했어요. 인터넷 연결을 확인해 주세요.", 3500)
 
     def _on_update_downloaded(self, path):
         self._update_path = path
@@ -3876,6 +3894,10 @@ class Gomrami(QWidget):
             return
         busy = any(w.isVisible() for w in self.chats.values()) or \
             (self.settings_win is not None and self.settings_win.isVisible()) or self.alarm_active()
+        if getattr(self, "_update_now", False):     # '지금 확인'을 눌렀으면 바로 바꿈
+            busy = False
+            if self.settings_win is not None and self.settings_win.isVisible():
+                self.settings_win.apply()
         if busy:
             QTimer.singleShot(60000, self._apply_update_when_idle)
             return
@@ -4452,6 +4474,8 @@ def main():
     preload_sound(cfg.get("message_sound"))
     w = Gomrami(cfg, load_firebase_config())
     w.show()
+    if "--updated" in sys.argv:              # 업데이트로 다시 켜졌으면 알려주기
+        QTimer.singleShot(1500, lambda: w.me.set_bubble(f"업데이트가 완료됐어요! ({APP_VERSION})", 4000))
     w.relayout()
     code = app.exec()
     lock.unlock()

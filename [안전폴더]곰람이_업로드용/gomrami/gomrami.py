@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.18"
+APP_VERSION = "1.0.19"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -1755,13 +1755,15 @@ class Updater(QObject):
 
         def work():
             try:
-                with self._get(f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest") as r:
-                    rel = json.loads(r.read().decode("utf-8"))
-                ver = str(rel.get("tag_name") or "").lstrip("vV")
-                asset = next((a for a in rel.get("assets", []) if a.get("name") == UPDATE_ASSET), None)
-                if ver and asset and _ver_tuple(ver) > _ver_tuple(APP_VERSION):
-                    self.found.emit(ver, asset["browser_download_url"], str(rel.get("body") or "")[:400],
-                                    str(rel.get("html_url") or ""))
+                # api.github.com 은 시간당 횟수 제한이 있어서, 최신 릴리스 페이지가 넘겨주는 주소로 버전을 알아냄
+                with self._get(f"https://github.com/{UPDATE_REPO}/releases/latest") as r:
+                    final = r.geturl()
+                m = re.search(r"/releases/tag/v?([0-9][0-9A-Za-z.\-]*)", final or "")
+                ver = m.group(1) if m else ""
+                url = f"https://github.com/{UPDATE_REPO}/releases/download/v{ver}/{UPDATE_ASSET}"
+                page = f"https://github.com/{UPDATE_REPO}/releases/tag/v{ver}"
+                if ver and _ver_tuple(ver) > _ver_tuple(APP_VERSION):
+                    self.found.emit(ver, url, "", page)
                 elif manual:
                     self.none.emit(f"지금이 최신 버전이에요. ({APP_VERSION})")
             except Exception as e:

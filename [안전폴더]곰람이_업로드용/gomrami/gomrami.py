@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.16"
+APP_VERSION = "1.0.17"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -1190,6 +1190,7 @@ class FirebaseNet:
         self.ready = False
         self.offset_ms = 0.0
         self.img_cache = {}          # uid -> (ver, b64)
+        self.sticker_cache = {}      # uid -> (ver, [파일 경로])
         self.sound_cache = {}        # uid -> (ver, {kind: path})
         self.friend_uids = []
         self.visible = True          # 친구에게 접속 중으로 보이기
@@ -1403,6 +1404,50 @@ class FirebaseNet:
         if self.ready:
             self.submit(self._upload_emoji, str(text or "")[:60])
 
+    def set_stickers(self, items):
+        """내가 만든 이모티콘을 올려서 친구도 나와의 대화창에서 쓰게"""
+        if self.ready:
+            self.submit(self._upload_stickers, dict(items))
+
+    def _upload_stickers(self, items):
+        ver = hashlib.sha1("|".join(sorted(items)).encode("utf-8")).hexdigest()[:12] if items else ""
+        if items:
+            self._db("PUT", f"users/{self.uid}/stickers", items)
+        else:
+            self._db("DELETE", f"users/{self.uid}/stickers")
+        self._db("PUT", f"users/{self.uid}/profile/sticker_ver", ver)
+        if self.visible:
+            self._announce("hello")
+
+    def _friend_stickers(self, fuid, ver):
+        """친구가 만든 이모티콘을 받아서 파일로 저장 (바뀌었을 때만)"""
+        if not ver:
+            return []
+        cached = self.sticker_cache.get(fuid)
+        if cached and cached[0] == ver and all(os.path.isfile(p) for p in cached[1]):
+            return cached[1]
+        d = self._db("GET", f"users/{fuid}/stickers") or {}
+        folder = os.path.join(STICKER_DIR, "friends", re.sub(r"[^A-Za-z0-9_-]", "_", fuid)[:64])
+        os.makedirs(folder, exist_ok=True)
+        paths = []
+        for k, b64 in sorted(d.items())[:STICKER_MAX] if isinstance(d, dict) else []:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", str(k)) or not isinstance(b64, str) or len(b64) > IMG_B64_MAX:
+                continue
+            try:
+                data = base64.b64decode(b64, validate=True)
+            except Exception:
+                continue
+            ext = ".png" if data[:4] == b"\x89PNG" else ".jpg" if data[:2] == b"\xff\xd8" else ""
+            if not ext:
+                continue
+            path = os.path.join(folder, k + ext)
+            if not os.path.isfile(path):
+                with open(path, "wb") as f:
+                    f.write(data)
+            paths.append(path)
+        self.sticker_cache[fuid] = (ver, paths)
+        return paths
+
     def set_fur(self, color):
         """털 색을 친구들도 보게 올리기 (빈 값이면 털 안 날림)"""
         if self.ready:
@@ -1610,7 +1655,13 @@ class FirebaseNet:
             last = prof.get("last_seen") or 0
             em = prof.get("emoji")
             fur = prof.get("fur")
+            try:
+                fst = self._friend_stickers(fuid, str(prof.get("sticker_ver") or ""))
+            except Exception as e:
+                log(f"친구 이모티콘 받기 실패: {describe_error(e)}")
+                fst = (self.sticker_cache.get(fuid) or ("", []))[1]
             result[fuid] = {
+                "stickers": fst,
                 "fur": str(fur)[:9] if isinstance(fur, str) else None,
                 "emoji": str(em)[:60] if isinstance(em, str) else None,   # None = 예전 버전 친구
                 "sounds": fsounds,
@@ -2763,6 +2814,7 @@ class ChatWindow(QWidget):
         lay.addLayout(self.grid)
         self.sgrid = QGridLayout()      # 내가 만든 이모티콘
         self.sgrid.setSpacing(2)
+        self.sgrid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)   # 버튼이 양 끝으로 벌어지지 않게
         self._fill_stickers()
         lay.addLayout(self.sgrid)
         row = QHBoxLayout()
@@ -2863,6 +2915,22 @@ class ChatWindow(QWidget):
             self.sgrid.addWidget(add, n // cols, n % cols)
         else:
             self.sgrid.addWidget(add, 0, 0, 1, cols)
+        fr = self.owner.friends.get(self.uid)
+        fst = [p for p in (getattr(fr, "stickers", None) or []) if os.path.isfile(p)]
+        if fst:                                   # 친구가 만든 이모티콘 (이 대화에서 같이 쓰기)
+            row = n // cols + 1
+            lab = QLabel(f"{fr.name}의 이모티콘")
+            lab.setObjectName("count")
+            self.sgrid.addWidget(lab, row, 0, 1, cols)
+            for i, p in enumerate(fst):
+                b = QToolButton()
+                b.setObjectName("stk")
+                b.setIcon(QIcon(p))
+                b.setIconSize(QPixmap(30, 30).size())
+                b.setFixedSize(36, 36)
+                b.setToolTip("누르면 바로 보내요")
+                b.clicked.connect(lambda _=False, p=p: self._send_sticker_file(p))
+                self.sgrid.addWidget(b, row + 1 + i // cols, i % cols)
 
     def _make_sticker(self):
         names = list(self.owner.cfg.get("stickers") or [])
@@ -2888,6 +2956,8 @@ class ChatWindow(QWidget):
         save_config(self.owner.cfg)
         for w in self.owner.chats.values():
             w._fill_stickers()
+        if self.owner.net:
+            self.owner.net.set_stickers(self.owner.my_stickers_payload())
 
     def _sticker_menu(self, name):
         m = QMenu(self)
@@ -2903,10 +2973,15 @@ class ChatWindow(QWidget):
             pass
         for w in self.owner.chats.values():
             w._fill_stickers()
+        if self.owner.net:
+            self.owner.net.set_stickers(self.owner.my_stickers_payload())
 
     def _send_sticker(self, name):
+        self._send_sticker_file(os.path.join(STICKER_DIR, name))
+
+    def _send_sticker_file(self, path):
         try:
-            with open(os.path.join(STICKER_DIR, name), "rb") as f:
+            with open(path, "rb") as f:
                 data = f.read()
         except OSError:
             return
@@ -3438,6 +3513,19 @@ class Gomrami(QWidget):
             self.update()
 
     # ---- 누르면 튀어나오는 이모지
+    def my_stickers_payload(self):
+        out = {}
+        for n in self.cfg.get("stickers") or []:
+            key = os.path.splitext(n)[0]
+            try:
+                with open(os.path.join(STICKER_DIR, n), "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+            except OSError:
+                continue
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", key) and len(b64) <= IMG_B64_MAX:
+                out[key] = b64
+        return out
+
     def my_fur(self):
         """내 털 색 (털 날리기를 끄면 빈 값)"""
         return (self.cfg.get("fur_color") or DEFAULT_CONFIG["fur_color"]) if self.cfg.get("fur", True) else ""
@@ -4196,6 +4284,7 @@ class Gomrami(QWidget):
                 save_config(self.cfg)
             self.net.set_emoji(self.cfg.get("click_emoji", ""))
             self.net.set_fur(self.my_fur())
+            self.net.set_stickers(self.my_stickers_payload())
         elif name == "friends":
             self._apply_friends(args[0])
         elif name == "inbox":
@@ -4225,6 +4314,12 @@ class Gomrami(QWidget):
             s.sounds = info.get("sounds") or {}
             s.click_emoji = info.get("emoji")
             s.fur = info.get("fur")
+            st = list(info.get("stickers") or [])
+            if st != getattr(s, "stickers", []):
+                s.stickers = st
+                w = self.chats.get(uid)
+                if w is not None:
+                    w._fill_stickers()
             if s.image_ver != info["image_ver"]:
                 s.image_ver = info["image_ver"]
                 raw = b""

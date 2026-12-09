@@ -52,7 +52,8 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.20"
+APP_VERSION = "1.0.21"
+UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -3752,6 +3753,15 @@ class Gomrami(QWidget):
                     if b is self.me and self.alarm_active():
                         self.stop_alarm()
                         return
+                    if b is self.me and b.bubble_text == UPDATE_BUBBLE:   # 업데이트 말풍선 → 지금 바로 업데이트
+                        b.bubble_timer.stop()
+                        b.clear_bubble()
+                        self._update_now = True
+                        if self._update_path:
+                            self._apply_update_when_idle()
+                        else:
+                            self.me.set_bubble("업데이트 받는 중… 곧 다시 켜져요", 0)
+                        return
                     if b is not self.me:
                         uid = b.uid
                     elif b.bubble_text and b.bubble_text == getattr(self, "_my_bubble_text", None):
@@ -3880,6 +3890,8 @@ class Gomrami(QWidget):
         if manual:
             self._update_now = True
             self.me.set_bubble(f"새 버전 {ver} 받는 중… 곧 다시 켜져요", 0)
+        elif ver not in self._declined:
+            self.me.set_bubble(UPDATE_BUBBLE, 0, queue=True)   # 누르면 바로 업데이트, 안 눌러도 쉴 때 알아서 바뀜
         if ver in self._declined:                   # 이미 받는 중이거나 받아 둠
             if manual and self._update_path:
                 self._apply_update_when_idle()

@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.19"
+APP_VERSION = "1.0.20"
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -3747,13 +3747,21 @@ class Gomrami(QWidget):
                 self.place()
             return
         if e.button() == Qt.MouseButton.LeftButton:
-            for b in self.sprites():          # 말풍선을 누르면 닫힘
+            for b in self.sprites():          # 말풍선을 누르면 닫히고, 대화 말풍선이면 그 친구 대화창이 열림
                 if b.bubble_path is not None and b.bubble_path.contains(e.position()):
                     if b is self.me and self.alarm_active():
                         self.stop_alarm()
+                        return
+                    if b is not self.me:
+                        uid = b.uid
+                    elif b.bubble_text and b.bubble_text == getattr(self, "_my_bubble_text", None):
+                        uid = getattr(self, "_my_bubble_uid", None)     # 내가 보낸 말 → 받은 친구 대화창
                     else:
-                        b.bubble_timer.stop()
-                        b.clear_bubble()
+                        uid = None
+                    b.bubble_timer.stop()
+                    b.clear_bubble()
+                    if uid in self.friends and self.net:
+                        self.open_chat(self.friends[uid])
                     return
         s = self._sprite_at(e.position())
         if not s:
@@ -3952,7 +3960,9 @@ class Gomrami(QWidget):
         self.net.message(uid, text, img_b64, sticker)
         append_history(uid, True, text, name, sticker)
         secs = int(self.fpref(uid)["msg_time"])
-        self.me.set_bubble(text or ("(이모티콘)" if sticker else "(사진)"), secs * 1000)   # 내가 보낸 말도 내 곰람이 위에
+        shown = text or ("(이모티콘)" if sticker else "(사진)")
+        self.me.set_bubble(shown, secs * 1000)   # 내가 보낸 말도 내 곰람이 위에
+        self._my_bubble_text, self._my_bubble_uid = shown, uid
         if uid in self.chats:
             self.chats[uid].refresh()
 

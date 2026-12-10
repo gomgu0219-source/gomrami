@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.25"
+APP_VERSION = "1.0.26"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -93,7 +93,6 @@ WAKE_MINUTES = 30          # 밤에 눌러서 깨우면 이만큼 깨어 있음
 WEATHER_REFRESH_MS = 30 * 60 * 1000
 WEATHER_HOVER_DEFAULT = "{이모지} {기온}° {날씨} · {시각}"            # 캐릭터에 마우스를 올리면 뜨는 문구 (친구에게도)
 WEATHER_HOVER_OLD = "{이모지} {기온}° {날씨} · {인사}"                # 1.0.24 기본 문구 (바꾸지 않았으면 새 기본으로)
-WEATHER_TEXT_DEFAULT = "{이모지} {지역} 지금 {날씨}, {기온}°C예요!"    # 그걸 누르면 뜨는 말풍선
 
 SIZES = (("작게", 56), ("보통", 80), ("크게", 110))
 GIF_SHARE_LIMIT = 200_000     # 이 크기 이하 GIF는 친구에게도 움직이는 그대로 보임
@@ -136,9 +135,8 @@ DEFAULT_CONFIG = {
     "night_mode": True,               # 밤에 꾸벅꾸벅 졸기
     "night_start": 0,                 # 밤 모드 시작 시각 (0~23시)
     "night_end": 6,                   # 밤 모드 끝 시각 (0~23시, 시작보다 작으면 다음 날)
-    "weather": False,                 # 날씨 알림 (마우스를 올리면 날씨·인사, 누르면 말풍선)
+    "weather": False,                 # 날씨·시각 칸 (캐릭터에 마우스를 올리면 보임, 친구에게도)
     "weather_hover": WEATHER_HOVER_DEFAULT,
-    "weather_text": WEATHER_TEXT_DEFAULT,
     "weather_place": "",              # 날씨 지역 (예: 서울특별시, 수원시)
     "weather_geo": {},                # 찾은 지역 좌표 (다시 안 찾도록)
     "type_bounce": 0.14,              # 키보드 칠 때 도잉도잉 세기 (0 = 끔)
@@ -1278,7 +1276,6 @@ def clean_wx(wx):
     return {"place": str(wx.get("place") or "")[:40] if isinstance(wx.get("place"), str) else "",
             "temp": t, "code": int(c) if c is not None else None, "day": bool(wx.get("day", True)),
             "hover": str(wx.get("hover"))[:60] if isinstance(wx.get("hover"), str) else "",
-            "text": str(wx.get("text"))[:100] if isinstance(wx.get("text"), str) else "",
             "tz": int(max(-840, min(840, tz))) if tz is not None else None}
 
 
@@ -2604,7 +2601,7 @@ class SettingsWindow(QWidget):
         pv_sleep.clicked.connect(self.o.preview_sleep)
         f.addRow("조는 시간", _row(self.night_from, QLabel("부터"), self.night_to, QLabel("까지"), "stretch", pv_sleep))
         f.addRow("", _hint("24시간제예요. 예) 23시부터 7시까지처럼 자정을 넘겨도 돼요. 졸 때 누르면 깨서 30분 동안 깨어 있어요."))
-        self.weather_ck = QCheckBox("날씨 알림 (내 캐릭터에 마우스를 올리면 날씨·인사, 누르면 말풍선)")
+        self.weather_ck = QCheckBox("날씨·시각 칸 (캐릭터에 마우스를 올리면 보여요)")
         f.addRow("", self.weather_ck)
         self.weather_edit = QLineEdit()
         self.weather_edit.setMaxLength(40)
@@ -2614,13 +2611,10 @@ class SettingsWindow(QWidget):
         f.addRow("", self.weather_lb)
         self.whover_edit = QLineEdit()
         self.whover_edit.setMaxLength(60)
-        f.addRow("마우스 올리면", self.whover_edit)
-        self.wtext_edit = QLineEdit()
-        self.wtext_edit.setMaxLength(100)
-        f.addRow("누르면 말풍선", self.wtext_edit)
+        f.addRow("마우스 올리면", _row(self.whover_edit, self._emoji_btn(self.whover_edit)))
         f.addRow("", _hint("{이모지} → ☀️🌧️ 등,  {날씨} → 맑음/비 등,  {기온} → 숫자,  {지역} → 넣은 지역,\n"
                            "{시각} → 오후 3:04,  {인사} → 좋은 아침·오후·저녁이에요, 늦은 밤이에요,  / → 줄바꿈\n"
-                           "비우면 기본 문구로 돌아가요. 켜 두면 친구도 내 캐릭터에 마우스를 올려 볼 수 있어요 (지역 이름도 보여요)."))
+                           "비우면 기본 문구로 돌아가요. 켜 두면 친구 화면에서도 내 캐릭터에 마우스를 올리면 보여요 (지역 이름도 보여요)."))
         f.addRow("", _hint("날씨 정보: Open-Meteo.com (무료, CC BY 4.0)"))
         self.screen_cb = QComboBox()
         f.addRow("표시할 모니터", self.screen_cb)
@@ -2634,7 +2628,7 @@ class SettingsWindow(QWidget):
         f = self._tab("정각 알림", "alarm")
         self.chime_text = QLineEdit()
         self.chime_text.setMaxLength(60)
-        f.addRow("알림 말투", self.chime_text)
+        f.addRow("알림 말투", _row(self.chime_text, self._emoji_btn(self.chime_text)))
         f.addRow("", _hint("{오전오후} → 오전·오후,  {시} → 1~12,  {24시} → 0~23,  / → 줄바꿈\n예) {오전오후} {시}시다곰!"))
         self.count_cb = QComboBox()
         for label, v in CHIME_COUNTS:
@@ -2685,25 +2679,25 @@ class SettingsWindow(QWidget):
         f.addRow("내 이름", self.name_edit)
         self.poke_edit = QLineEdit()
         self.poke_edit.setMaxLength(20)
-        f.addRow("콕 문구", self.poke_edit)
+        f.addRow("콕 문구", _row(self.poke_edit, self._emoji_btn(self.poke_edit)))
         self.status_edit = QLineEdit()
         self.status_edit.setMaxLength(STATUS_MAX)
         self.status_edit.setPlaceholderText("예: 공부 중, 잠깐 자리 비움")
-        f.addRow("상태 메시지", self.status_edit)
+        f.addRow("상태 메시지", _row(self.status_edit, self._emoji_btn(self.status_edit)))
         f.addRow("", _hint("캐릭터 머리 위에 떠요. 친구 화면에도 보여요. / 를 넣으면 줄바꿈돼요."))
         self.greet_edit = QLineEdit()
         self.greet_edit.setMaxLength(20)
         pv_greet = QPushButton("미리보기")
         pv_greet.setObjectName("light")
         pv_greet.clicked.connect(lambda: self.o.preview_greet(self.greet_edit.text().strip()))
-        f.addRow("켤 때 인사", _row(self.greet_edit, pv_greet))
+        f.addRow("켤 때 인사", _row(self.greet_edit, self._emoji_btn(self.greet_edit), pv_greet))
         f.addRow("", _hint("내가 곰람이를 켜면 친구 화면에서 내 곰람이가 손 흔들며 하는 말이에요. / 를 넣으면 줄바꿈돼요."))
         self.hifive_edit = QLineEdit()
         self.hifive_edit.setMaxLength(20)
         pv_hf = QPushButton("미리보기")
         pv_hf.setObjectName("light")
         pv_hf.clicked.connect(lambda: self.o._play_high_five(None, self.hifive_edit.text().strip()))
-        f.addRow("하이파이브 문구", _row(self.hifive_edit, pv_hf))
+        f.addRow("하이파이브 문구", _row(self.hifive_edit, self._emoji_btn(self.hifive_edit), pv_hf))
         f.addRow("", _hint("친구와 5초 안에 서로 누르면 하이파이브! 내 곰람이 말풍선이에요 (친구 화면에도)."))
         self.online_ck = QCheckBox("친구에게 접속 중으로 보이기")
         f.addRow("", self.online_ck)
@@ -2786,7 +2780,6 @@ class SettingsWindow(QWidget):
         self.weather_ck.setChecked(bool(c.get("weather", False)))
         self.weather_edit.setText(c.get("weather_place") or "")
         self.whover_edit.setText(c.get("weather_hover") or WEATHER_HOVER_DEFAULT)
-        self.wtext_edit.setText(c.get("weather_text") or WEATHER_TEXT_DEFAULT)
         self._weather_hint()
         self.screen_cb.clear()
         primary = QGuiApplication.primaryScreen()
@@ -2988,6 +2981,30 @@ class SettingsWindow(QWidget):
             self._set_fur_color(col.name())
             self.fur_ck.setChecked(True)
 
+    def _emoji_btn(self, edit):
+        """문구 칸 옆 이모지 버튼 (윈도우 이모지 창(Win+.)으로 넣으면 동물 등 일부 이모지가 깨져서)"""
+        b = QPushButton("😀")
+        b.setObjectName("light")
+        b.setFixedWidth(38)
+        b.setToolTip("이모지 넣기")
+        b.setStyleSheet("QPushButton { font-family: 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji'; padding: 3px 4px; }")
+        b.clicked.connect(lambda: self._open_insert_picker(edit))
+        return b
+
+    def _open_insert_picker(self, edit):
+        self._ins_target = edit
+        if getattr(self, "_ins_picker", None) is None:
+            self._ins_picker = EmojiPicker(self, "이모지 넣기")
+            self._ins_picker.picked.connect(self._insert_emoji)
+        self._ins_picker.show()
+        self._ins_picker.raise_()
+        self._ins_picker.activateWindow()
+
+    def _insert_emoji(self, e):
+        edit = getattr(self, "_ins_target", None)
+        if edit is not None:
+            edit.insert(e)            # 글자 수 제한(setMaxLength)을 넘으면 Qt가 알아서 안 넣음
+
     def _pick_click_emoji(self):
         if getattr(self, "_picker", None) is None:
             self._picker = EmojiPicker(self, "누르면 나오는 이모지 고르기")
@@ -3046,7 +3063,6 @@ class SettingsWindow(QWidget):
         c["night_start"], c["night_end"] = self.night_from.value(), self.night_to.value()
         o._update_sleep()
         c["weather_hover"] = self.whover_edit.text().strip()[:60] or WEATHER_HOVER_DEFAULT
-        c["weather_text"] = self.wtext_edit.text().strip()[:100] or WEATHER_TEXT_DEFAULT
         if not self.weather_ck.isChecked():
             o.weather_now = None
         place = " ".join(self.weather_edit.text().split())[:40]
@@ -4074,14 +4090,13 @@ class Gomrami(QWidget):
             wx = {"place": str(self.cfg.get("weather_place") or "")[:40], "temp": cur.get("temp"),
                   "code": cur.get("code"), "day": bool(cur.get("day", True)),
                   "hover": str(self.cfg.get("weather_hover") or WEATHER_HOVER_DEFAULT)[:60],
-                  "text": str(self.cfg.get("weather_text") or WEATHER_TEXT_DEFAULT)[:100],
                   "tz": int(off.total_seconds() // 60) if off is not None else None}
             wx = {k: v for k, v in wx.items() if v is not None}
         if wx != getattr(self, "_wx_sent", "unset"):
             self._wx_sent = wx
             self.net.set_wx(wx)
 
-    # 캐릭터에 마우스를 올리면 날씨·시각 칸, 누르면 말풍선 (친구 캐릭터는 친구가 올린 정보로)
+    # 캐릭터에 마우스를 올리면 날씨·시각 칸 (친구 캐릭터는 친구가 올린 정보로)
     def has_hover_info(self, s):
         if s is None:
             return False
@@ -4099,7 +4114,7 @@ class Gomrami(QWidget):
             dt = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(minutes=wx["tz"])
         else:
             dt = datetime.datetime.now()
-        tmpl = wx.get("hover" if key == "weather_hover" else "text") or default
+        tmpl = wx.get("hover") or default
         return nl(fill_weather_text(tmpl, wx.get("place", ""), wx, dt))
 
     def hover_rect(self):
@@ -4141,16 +4156,6 @@ class Gomrami(QWidget):
         if s is not self._hovering:
             self._hovering = s
             self.place()
-
-    def _show_weather_bubble(self, s=None):
-        s = s or self._hovering
-        if s is None or not self.has_hover_info(s):
-            return
-        self._set_hover(None)
-        s.set_bubble(self.weather_line(s, "weather_text", WEATHER_TEXT_DEFAULT), 6000)
-        cur = getattr(self, "weather_now", None)
-        if s is self.me and cur is not None and time.time() - getattr(self, "_weather_at", 0) > 600:
-            self.refresh_weather()            # 10분 넘게 지난 날씨면 새로 받아 둠
 
     # ---- 누르면 튀어나오는 이모지
     def my_stickers_payload(self):
@@ -4399,10 +4404,6 @@ class Gomrami(QWidget):
                 self.place()
             return
         if e.button() == Qt.MouseButton.LeftButton:
-            hr, _ = self.hover_rect()
-            if hr is not None and hr.adjusted(-2, -2, 2, 2).contains(e.position()):
-                self._show_weather_bubble()          # 날씨 칸을 누르면 말풍선으로
-                return
             for b in self.sprites():          # 말풍선을 누르면 닫히고, 대화 말풍선이면 그 친구 대화창이 열림
                 if b.bubble_path is not None and b.bubble_path.contains(e.position()):
                     if b is self.me and self.alarm_active():
@@ -4493,8 +4494,6 @@ class Gomrami(QWidget):
         if s is self.me and self.alarm_active():      # 알람이 울리는 중이면 누르면 꺼짐
             self.stop_alarm()
             return
-        if s is self.me and self.cfg.get("weather"):   # 날씨 알림을 켜 두면 내 곰람이를 눌러도 날씨 말풍선
-            self._show_weather_bubble(self.me)
         if s is self.me:
             self.sound(self.cfg.get("click_sound"))
         else:

@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.22"
+APP_VERSION = "1.0.23"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -88,7 +88,6 @@ BUBBLE_W = 240
 STATUS_MAX = 30            # 상태 메시지 최대 글자 수
 HIFIVE_WINDOW = 5.0        # 서로 이 초 안에 누르면 하이파이브
 GREET_FRESH_MS = 120_000   # 이보다 오래된 '켜짐' 알림에는 인사 안 함 (꺼져 있는 동안 쌓인 것)
-NIGHT_HOURS = (0, 6)       # 밤 모드: 밤 12시 ~ 아침 6시
 WAKE_MINUTES = 30          # 밤에 눌러서 깨우면 이만큼 깨어 있음
 COLD_C = 5.0               # 이 기온(°C) 이하면 목도리
 WEATHER_REFRESH_MS = 30 * 60 * 1000
@@ -132,7 +131,9 @@ DEFAULT_CONFIG = {
     "status": "",                     # 상태 메시지 (친구에게도 보임)
     "greet_text": "왔다!",             # 내가 켜면 친구 화면에서 내 곰람이가 하는 인사
     "hifive_text": "하이파이브!",       # 하이파이브할 때 내 곰람이 말풍선 (친구 화면에도)
-    "night_mode": True,               # 밤 12시~아침 6시에 꾸벅꾸벅 졸기
+    "night_mode": True,               # 밤에 꾸벅꾸벅 졸기
+    "night_start": 0,                 # 밤 모드 시작 시각 (0~23시)
+    "night_end": 6,                   # 밤 모드 끝 시각 (0~23시, 시작보다 작으면 다음 날)
     "weather": False,                 # 날씨 소품 (비·눈 → 우산, 추우면 목도리)
     "weather_place": "",              # 날씨 지역 (예: 서울특별시, 수원시)
     "weather_geo": {},                # 찾은 지역 좌표 (다시 안 찾도록)
@@ -2511,9 +2512,16 @@ class SettingsWindow(QWidget):
         self.fur_btn.clicked.connect(self._pick_fur_color)
         self._fur_color = DEFAULT_CONFIG["fur_color"]
         f.addRow("", _row(self.fur_ck, self.fur_btn, "stretch"))
-        self.night_ck = QCheckBox("밤 모드 (밤 12시~아침 6시에 꾸벅꾸벅 졸기)")
+        self.night_ck = QCheckBox("밤 모드 (밤에 꾸벅꾸벅 졸기)")
         f.addRow("", self.night_ck)
-        f.addRow("", _hint("졸 때 누르면 깨서 30분 동안 깨어 있어요."))
+        self.night_from, self.night_to = QSpinBox(), QSpinBox()
+        for sp in (self.night_from, self.night_to):
+            sp.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+            sp.setRange(0, 23)
+            sp.setSuffix(" 시")
+            sp.setFixedWidth(64)
+        f.addRow("조는 시간", _row(self.night_from, QLabel("부터"), self.night_to, QLabel("까지"), "stretch"))
+        f.addRow("", _hint("24시간제예요. 예) 23시부터 7시까지처럼 자정을 넘겨도 돼요. 졸 때 누르면 깨서 30분 동안 깨어 있어요."))
         self.weather_ck = QCheckBox("날씨 소품 (비·눈 오면 우산, 5°C 이하면 목도리)")
         f.addRow("", self.weather_ck)
         self.weather_edit = QLineEdit()
@@ -2675,6 +2683,9 @@ class SettingsWindow(QWidget):
         self.fur_ck.setChecked(bool(c.get("fur", True)))
         self._set_fur_color(c.get("fur_color") or DEFAULT_CONFIG["fur_color"])
         self.night_ck.setChecked(bool(c.get("night_mode", True)))
+        a, b = self.o.night_range()
+        self.night_from.setValue(a)
+        self.night_to.setValue(b)
         self.weather_ck.setChecked(bool(c.get("weather", False)))
         self.weather_edit.setText(c.get("weather_place") or "")
         self._weather_hint()
@@ -2932,6 +2943,7 @@ class SettingsWindow(QWidget):
         if o.my_fur() != old_fur and o.net:
             o.net.set_fur(o.my_fur())
         c["night_mode"] = self.night_ck.isChecked()
+        c["night_start"], c["night_end"] = self.night_from.value(), self.night_to.value()
         o._update_sleep()
         place = " ".join(self.weather_edit.text().split())[:40]
         if self.weather_ck.isChecked() != bool(c.get("weather")) or place != (c.get("weather_place") or ""):
@@ -3846,12 +3858,27 @@ class Gomrami(QWidget):
     # ---- 밤 모드 · 내 접속 표시
     def _update_sleep(self):
         h = datetime.datetime.now().hour
-        night = bool(self.cfg.get("night_mode", True)) and NIGHT_HOURS[0] <= h < NIGHT_HOURS[1]
+        night = bool(self.cfg.get("night_mode", True)) and self.is_night_hour(h)
         sleep = night and time.time() >= self._awake_until
         if sleep != self.me.sleeping:
             self.me.sleeping = sleep
             self.update_mask()
             self.update()
+
+    def night_range(self):
+        def hour(key):
+            try:
+                return max(0, min(23, int(self.cfg.get(key, DEFAULT_CONFIG[key]))))
+            except (TypeError, ValueError):
+                return DEFAULT_CONFIG[key]
+        return hour("night_start"), hour("night_end")
+
+    def is_night_hour(self, h):
+        """시작~끝 시각 사이면 밤 (예: 23시~7시처럼 자정을 넘겨도 됨, 시작과 끝이 같으면 안 졸음)"""
+        a, b = self.night_range()
+        if a == b:
+            return False
+        return a <= h < b if a < b else (h >= a or h < b)
 
     def _refresh_my_online(self):
         """친구에게 오프라인으로 보이면(숨김·연결 끊김) 내 화면에서도 흐리게"""

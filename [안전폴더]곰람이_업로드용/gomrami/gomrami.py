@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.31"
+APP_VERSION = "1.0.32"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -145,6 +145,8 @@ DEFAULT_CONFIG = {
     "birthday": "",                   # 내 생일 "MM-DD" (친구에게도 보임)
     "focus_minutes": 25,              # 집중 타이머 길이(분)
     "cheer_text": "화이팅!",           # 친구에게 보내는 응원 문구
+    "pet_self_text": "헤헤 💕",         # 내 캐릭터를 쓰다듬을 때 말풍선
+    "pet_text": "흥! 💢",              # 친구가 내 캐릭터를 쓰다듬을 때 말풍선 (친구 화면에도)
     "friendship": {},                 # 친구 uid -> {"p": 우정 점수, "lv": 레벨}
     "weather": False,                 # 날씨·시각 칸 (캐릭터에 마우스를 올리면 보임, 친구에게도)
     "weather_hover": WEATHER_HOVER_DEFAULT,
@@ -1677,13 +1679,13 @@ class FirebaseNet:
         if self.ready:
             self.submit(self._upload_status, str(text or "")[:STATUS_MAX])
 
-    def set_texts(self, greet, hifive):
-        """인사·하이파이브 문구를 친구들도 보게 올리기"""
+    def set_texts(self, greet, hifive, pet=""):
+        """인사·하이파이브·쓰다듬기 문구를 친구들도 보게 올리기"""
         if self.ready:
-            self.submit(self._upload_texts, str(greet or "")[:20], str(hifive or "")[:20])
+            self.submit(self._upload_texts, str(greet or "")[:20], str(hifive or "")[:20], str(pet or "")[:30])
 
-    def _upload_texts(self, greet, hifive):
-        self._db("PATCH", f"users/{self.uid}/profile", {"greet": greet, "hifive": hifive})
+    def _upload_texts(self, greet, hifive, pet):
+        self._db("PATCH", f"users/{self.uid}/profile", {"greet": greet, "hifive": hifive, "pet": pet})
 
     def send_keys(self, fuids, n, strength):
         """키보드 친 횟수만 묶어서 친구에게 (어떤 키인지는 안 보냄). 접속 중으로 보일 때만"""
@@ -1965,7 +1967,7 @@ class FirebaseNet:
             em = prof.get("emoji")
             fur = prof.get("fur")
             st = prof.get("status")
-            gt, ht = prof.get("greet"), prof.get("hifive")
+            gt, ht, pt = prof.get("greet"), prof.get("hifive"), prof.get("pet")
             wx = prof.get("wx")
             try:
                 fav = self._friend_avatar(fuid, str(prof.get("avatar_ver") or ""))
@@ -1985,6 +1987,7 @@ class FirebaseNet:
                 "focus": int(prof.get("focus")) if isinstance(prof.get("focus"), (int, float)) and not isinstance(prof.get("focus"), bool) else 0,
                 "greet": str(gt)[:20] if isinstance(gt, str) else "",
                 "hifive": str(ht)[:20] if isinstance(ht, str) else "",
+                "pet": str(pt)[:30] if isinstance(pt, str) else "",
                 "stickers": fst,
                 "avatar": fav,
                 "fur": str(fur)[:9] if isinstance(fur, str) else None,
@@ -2952,8 +2955,16 @@ class SettingsWindow(QWidget):
         self.cheer_edit = QLineEdit()
         self.cheer_edit.setMaxLength(40)
         f.addRow("응원 문구", _row(self.cheer_edit, self._emoji_btn(self.cheer_edit)))
-        f.addRow("", _hint("친구 캐릭터 우클릭 → 응원하기 📣\n"
-                           "그 밖에: 친구 캐릭터 위에서 마우스를 좌우로 문지르면 쓰다듬기 💕"))
+        f.addRow("", _hint("친구 캐릭터 우클릭 → 응원하기 📣"))
+        self._section(f, "쓰다듬기")
+        self.pet_self_edit = QLineEdit()
+        self.pet_self_edit.setMaxLength(30)
+        f.addRow("내가 쓰다듬으면", _row(self.pet_self_edit, self._emoji_btn(self.pet_self_edit)))
+        self.pet_edit = QLineEdit()
+        self.pet_edit.setMaxLength(30)
+        f.addRow("친구가 쓰다듬으면", _row(self.pet_edit, self._emoji_btn(self.pet_edit)))
+        f.addRow("", _hint("캐릭터 위에서 마우스를 좌우로 문지르면 쓰다듬기. 내 캐릭터는 좋아하고, 친구 캐릭터는 화내요.\n"
+                           "'친구가 쓰다듬으면' 문구는 친구가 내 캐릭터를 쓰다듬을 때 양쪽 화면에 떠요."))
         f = self._tab("🧸  친구별 설정", "friend_each")
         self.friend_cb = QComboBox()
         self.friend_cb.currentIndexChanged.connect(self._friend_changed)
@@ -3052,6 +3063,8 @@ class SettingsWindow(QWidget):
             self.online_ck.setChecked(bool(c.get("show_online", True)))
             self.share_typing_ck.setChecked(bool(c.get("share_typing", True)))
             self.cheer_edit.setText(c.get("cheer_text") or "화이팅!")
+            self.pet_self_edit.setText(c.get("pet_self_text") or "헤헤 💕")
+            self.pet_edit.setText(c.get("pet_text") or "흥! 💢")
             self.gap_sp.setValue(self.o.friend_gap())
             self.fedits = {}
             self.cur_uid = None
@@ -3370,9 +3383,11 @@ class SettingsWindow(QWidget):
             o.set_status(self.status_edit.text())
             gt = self.greet_edit.text().strip()[:20] or "왔다!"
             ht = self.hifive_edit.text().strip()[:20] or "하이파이브!"
-            if (gt, ht) != (c.get("greet_text") or "왔다!", c.get("hifive_text") or "하이파이브!"):
-                c["greet_text"], c["hifive_text"] = gt, ht
-                o.net.set_texts(gt, ht)
+            pt = self.pet_edit.text().strip()[:30] or "흥! 💢"
+            c["pet_self_text"] = self.pet_self_edit.text().strip()[:30] or "헤헤 💕"
+            if (gt, ht, pt) != (c.get("greet_text") or "왔다!", c.get("hifive_text") or "하이파이브!", c.get("pet_text") or "흥! 💢"):
+                c["greet_text"], c["hifive_text"], c["pet_text"] = gt, ht, pt
+                o.net.set_texts(gt, ht, pt)
             c["share_typing"] = self.share_typing_ck.isChecked()
             c["cheer_text"] = self.cheer_edit.text().strip()[:40] or "화이팅!"
             vis = self.online_ck.isChecked()
@@ -4570,12 +4585,18 @@ class Gomrami(QWidget):
         if s is self.me and not remote_name:
             s.start_motion("happy", 1.0)
             self.burst(s, ("💕", "💗"), 3)
+            if time.time() - self._pet_bubble_at > 5:
+                self._pet_bubble_at = time.time()
+                s.set_bubble(nl(self.cfg.get("pet_self_text") or "헤헤 💕"), 2500, queue=True)
             return
         s.start_motion("angry", 1.0)
         self.burst(s, ("💢", "💢", "😤"), 3)
         if time.time() - self._pet_bubble_at > 5:
             self._pet_bubble_at = time.time()
-            text = f"{remote_name}의 쓰담쓰담… 흥! 💢" if remote_name else "흥! 💢"
+            if remote_name:                    # 친구가 내 캐릭터를 쓰다듬음 → 내가 정한 문구
+                text = f"{remote_name}의 쓰담쓰담\n" + nl(self.cfg.get("pet_text") or "흥! 💢")
+            else:                              # 내가 친구 캐릭터를 쓰다듬음 → 친구가 정한 문구
+                text = nl(getattr(s, "pet_text", "") or "흥! 💢")
             s.set_bubble(text, 2500, queue=True)
         if remote_name:
             return
@@ -4625,6 +4646,50 @@ class Gomrami(QWidget):
             self.net.set_avatar("")
 
     # ---- 우정 레벨
+    FRIEND_TITLES = ((7, "영혼의 단짝"), (5, "베프"), (4, "단짝"), (3, "친한 친구"), (2, "친구"), (1, "아는 사이"))
+
+    @classmethod
+    def title_for(cls, lv):
+        for need, t in cls.FRIEND_TITLES:
+            if lv >= need:
+                return t
+        return "아는 사이"
+
+    def celebrate_level(self, uid, lv):
+        """우정 레벨이 오르면: 둘이 같이 폴짝 + 하트 폭죽 + 새 칭호"""
+        s = self.friends.get(uid)
+        if s is None or s.slot.isNull():
+            return
+        d = 1 if s.slot.center().x() >= self.me.slot.center().x() else -1
+        self.me.start_motion("hifive", 0.9, d)
+        s.start_motion("hifive", 0.9, -d)
+        self.burst(s, ("💞", "💖", "✨"), 8)
+        self.burst(self.me, ("💞", "💖", "✨"), 6)
+        title = self.title_for(lv)
+        s.set_bubble(f"우정 Lv.{lv}!\n이제 '{title}' 💞", 5000, queue=True)
+        self.sound(self.cfg.get("click_sound"))
+
+    def _friendship_hearts(self):
+        """친한 친구(Lv.3 이상)와 둘 다 켜져 있으면 가끔 둘 사이에 하트가 퐁"""
+        if not self.me.online or self.me.slot.isNull():
+            return
+        a = self.me.image_rect()
+        now_m = time.monotonic()
+        for uid, s in self.friends.items():
+            if not s.online or s.slot.isNull():
+                continue
+            if self.level_for(int(self.friendship(uid)["p"])) < 3:
+                continue
+            b = s.image_rect()
+            up = 1 if self.flipped else -1
+            y = (max(a.bottom(), b.bottom()) - 4) if self.flipped else (min(a.top(), b.top()) + 4)
+            self.particles.append({"text": "💕", "px": int(max(16, min(28, self.me.size * 0.3))),
+                                   "x": (a.center().x() + b.center().x()) / 2, "y": y, "vx": 0, "vy": up * 35,
+                                   "t0": now_m, "life": 1.8, "rot": 0})
+        if not self.ptimer.isActive():
+            self._last_tick = now_m
+            self.ptimer.start()
+
     @staticmethod
     def level_for(points):
         lv = 1
@@ -4646,9 +4711,7 @@ class Gomrami(QWidget):
         lv = self.level_for(d["p"])
         if lv > int(d.get("lv", 1)):
             d["lv"] = lv
-            s = self.friends[uid]
-            s.set_bubble(f"우정 레벨 {lv}! 💞", 4000, queue=True)
-            self.burst(s, ("💞", "✨"), 5)
+            self.celebrate_level(uid, lv)
             save = True
         if save:
             save_config(self.cfg)
@@ -4657,7 +4720,7 @@ class Gomrami(QWidget):
         d = self.friendship(uid)
         lv = self.level_for(int(d["p"]))
         need = 25 * lv * (lv + 1) - int(d["p"])
-        return f"우정 Lv.{lv} (다음 레벨까지 {need}점)"
+        return f"우정 Lv.{lv} '{self.title_for(lv)}' (다음 레벨까지 {need}점)"
 
     # ---- 하이파이브 · 접속 인사
     def _try_high_five(self, uid):
@@ -5203,7 +5266,7 @@ class Gomrami(QWidget):
         self._track_pet(s, e.position())
         if s and s is not self.me and not self.has_hover_info(s):     # 날씨 정보가 없는 친구는 이름만
             QToolTip.showText(e.globalPosition().toPoint(),
-                              f"{s.name} · {'접속 중' if s.online else '오프라인'} · 우정 Lv.{self.level_for(int(self.friendship(s.uid)['p']))}", self)
+                              f"{s.name} · {'접속 중' if s.online else '오프라인'} · {self.title_for(self.level_for(int(self.friendship(s.uid)['p'])))} Lv.{self.level_for(int(self.friendship(s.uid)['p']))}", self)
         else:
             QToolTip.hideText()
         hr, _ = self.hover_rect()
@@ -5721,6 +5784,10 @@ class Gomrami(QWidget):
         if self._together_tick >= 60:                 # 1분마다: 생일 확인, 같이 켜 둔 친구 우정 +1
             self._together_tick = 0
             self._check_birthdays()
+            self._heart_min = getattr(self, "_heart_min", 0) + 1
+            if self._heart_min >= 10:                    # 10분마다 친한 친구와 하트
+                self._heart_min = 0
+                self._friendship_hearts()
             if self.me.online and self.net:
                 for uid, fs in list(self.friends.items()):
                     if fs.online:
@@ -5831,7 +5898,8 @@ class Gomrami(QWidget):
             self.share_wx()
             self._sleep_sent = None
             self._update_sleep()
-            self.net.set_texts(self.cfg.get("greet_text") or "왔다!", self.cfg.get("hifive_text") or "하이파이브!")
+            self.net.set_texts(self.cfg.get("greet_text") or "왔다!", self.cfg.get("hifive_text") or "하이파이브!",
+                               self.cfg.get("pet_text") or "흥! 💢")
             self.net.set_fur(self.my_fur())
             self.net.set_stickers(self.my_stickers_payload())
             self.net.set_avatar(self.my_avatar_b64())
@@ -5874,6 +5942,7 @@ class Gomrami(QWidget):
                 self.update_mask()
             s.greet_text = info.get("greet") or ""
             s.hifive_text = info.get("hifive") or ""
+            s.pet_text = info.get("pet") or ""
             s.sounds = info.get("sounds") or {}
             s.click_emoji = info.get("emoji")
             s.fur = info.get("fur")

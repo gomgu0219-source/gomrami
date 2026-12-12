@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.33"
+APP_VERSION = "1.0.34"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -93,9 +93,10 @@ WRAP_FLAGS = Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value
 STATUS_MAX = 30            # 상태 메시지 최대 글자 수
 HIFIVE_WINDOW = 5.0        # 서로 이 초 안에 누르면 하이파이브
 GREET_FRESH_MS = 120_000   # 이보다 오래된 '켜짐' 알림에는 인사 안 함 (꺼져 있는 동안 쌓인 것)
-HOLD_LAUNCH_MS = 10_000          # 내 캐릭터를 10초 꾹 누르면 위로 발사 (이스터에그)
+PET_DEFAULT = {"love": "좋아 💕", "angry": "흥! 💢"}   # 쓰다듬기 반응별 기본 문구
+HOLD_LAUNCH_MS = 5_000           # 캐릭터를 5초 꾹 누르면 위로 발사 (이스터에그)
 PET_REVERSALS, PET_WINDOW = 4, 1.5   # 1.5초 안에 마우스를 좌우로 4번 문지르면 쓰다듬기
-TAP_COUNT, TAP_WINDOW = 6, 2.0   # 2초 안에 6번 우다다 누르면 어지러워함
+TAP_COUNT, TAP_WINDOW = 5, 2.5   # 2.5초 안에 5번 우다다 누르면 어지러워함
 WEATHER_REFRESH_MS = 30 * 60 * 1000
 WEATHER_HOVER_DEFAULT = "{이모지} {기온}° {날씨} · {시각}"            # 캐릭터에 마우스를 올리면 뜨는 문구 (친구에게도)
 WEATHER_HOVER_OLD = "{이모지} {기온}° {날씨} · {인사}"                # 1.0.24 기본 문구 (바꾸지 않았으면 새 기본으로)
@@ -147,7 +148,8 @@ DEFAULT_CONFIG = {
     "focus_minutes": 25,              # 집중 타이머 길이(분)
     "cheer_text": "화이팅!",           # 친구에게 보내는 응원 문구
     "pet_self_text": "헤헤 💕",         # 내 캐릭터를 쓰다듬을 때 말풍선
-    "pet_text": "흥! 💢",              # 친구가 내 캐릭터를 쓰다듬을 때 말풍선 (친구 화면에도)
+    "pet_text": "좋아 💕",             # 친구가 내 캐릭터를 쓰다듬을 때 말풍선 (친구 화면에도)
+    "pet_mood": "love",                # 친구가 쓰다듬으면 love=좋아함, angry=화냄
     "friendship": {},                 # 친구 uid -> {"p": 우정 점수, "lv": 레벨}
     "weather": False,                 # 날씨·시각 칸 (캐릭터에 마우스를 올리면 보임, 친구에게도)
     "weather_hover": WEATHER_HOVER_DEFAULT,
@@ -188,6 +190,7 @@ def resolve_path(p):
 
 def load_config():
     cfg = copy.deepcopy(DEFAULT_CONFIG)
+    data = None
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -195,6 +198,10 @@ def load_config():
             cfg.update(data)
     except Exception:
         pass
+    if not (isinstance(data, dict) and "pet_mood" in data) and cfg.get("pet_text") == PET_DEFAULT["angry"]:
+        cfg["pet_text"] = PET_DEFAULT["love"]       # 예전 기본(화냄) 문구 → 새 기본(좋아함)
+    if cfg.get("pet_mood") not in PET_DEFAULT:
+        cfg["pet_mood"] = "love"
     if not isinstance(cfg.get("offsets"), dict):
         cfg["offsets"] = {}
     if cfg.get("size") not in [v for _, v in SIZES]:
@@ -1680,13 +1687,14 @@ class FirebaseNet:
         if self.ready:
             self.submit(self._upload_status, str(text or "")[:STATUS_MAX])
 
-    def set_texts(self, greet, hifive, pet=""):
-        """인사·하이파이브·쓰다듬기 문구를 친구들도 보게 올리기"""
+    def set_texts(self, greet, hifive, pet="", petm="love"):
+        """인사·하이파이브·쓰다듬기 문구(와 쓰다듬기 반응)를 친구들도 보게 올리기"""
         if self.ready:
-            self.submit(self._upload_texts, str(greet or "")[:20], str(hifive or "")[:20], str(pet or "")[:30])
+            self.submit(self._upload_texts, str(greet or "")[:20], str(hifive or "")[:20], str(pet or "")[:30],
+                        "angry" if petm == "angry" else "love")
 
-    def _upload_texts(self, greet, hifive, pet):
-        self._db("PATCH", f"users/{self.uid}/profile", {"greet": greet, "hifive": hifive, "pet": pet})
+    def _upload_texts(self, greet, hifive, pet, petm="love"):
+        self._db("PATCH", f"users/{self.uid}/profile", {"greet": greet, "hifive": hifive, "pet": pet, "petm": petm})
 
     def send_keys(self, fuids, n, strength):
         """키보드 친 횟수만 묶어서 친구에게 (어떤 키인지는 안 보냄). 접속 중으로 보일 때만"""
@@ -1989,6 +1997,7 @@ class FirebaseNet:
                 "greet": str(gt)[:20] if isinstance(gt, str) else "",
                 "hifive": str(ht)[:20] if isinstance(ht, str) else "",
                 "pet": str(pt)[:30] if isinstance(pt, str) else "",
+                "petm": "angry" if prof.get("petm") == "angry" else "love",
                 "stickers": fst,
                 "avatar": fav,
                 "fur": str(fur)[:9] if isinstance(fur, str) else None,
@@ -2967,11 +2976,16 @@ class SettingsWindow(QWidget):
         self.pet_self_edit = QLineEdit()
         self.pet_self_edit.setMaxLength(30)
         f.addRow("내가 쓰다듬으면", _row(self.pet_self_edit, self._emoji_btn(self.pet_self_edit)))
+        self.pet_mood_cb = QComboBox()
+        self.pet_mood_cb.addItem("좋아함 💕", "love")
+        self.pet_mood_cb.addItem("화냄 💢", "angry")
+        self.pet_mood_cb.currentIndexChanged.connect(self._pet_mood_changed)
+        f.addRow("친구가 쓰다듬으면 반응", self.pet_mood_cb)
         self.pet_edit = QLineEdit()
         self.pet_edit.setMaxLength(30)
         f.addRow("친구가 쓰다듬으면", _row(self.pet_edit, self._emoji_btn(self.pet_edit)))
-        f.addRow("", _hint("캐릭터 위에서 마우스를 좌우로 문지르면 쓰다듬기. 내 캐릭터는 좋아하고, 친구 캐릭터는 화내요.\n"
-                           "'친구가 쓰다듬으면' 문구는 친구가 내 캐릭터를 쓰다듬을 때 양쪽 화면에 떠요."))
+        f.addRow("", _hint("캐릭터 위에서 마우스를 좌우로 문지르면 쓰다듬기.\n"
+                           "친구가 내 캐릭터를 쓰다듬으면 위에서 고른 반응과 문구가 양쪽 화면에 떠요."))
         f = self._tab("🧸  친구별 설정", "friend_each")
         self.friend_cb = QComboBox()
         self.friend_cb.currentIndexChanged.connect(self._friend_changed)
@@ -3071,7 +3085,11 @@ class SettingsWindow(QWidget):
             self.share_typing_ck.setChecked(bool(c.get("share_typing", True)))
             self.cheer_edit.setText(c.get("cheer_text") or "화이팅!")
             self.pet_self_edit.setText(c.get("pet_self_text") or "헤헤 💕")
-            self.pet_edit.setText(c.get("pet_text") or "흥! 💢")
+            mood = c.get("pet_mood") if c.get("pet_mood") in PET_DEFAULT else "love"
+            self.pet_mood_cb.blockSignals(True)
+            self.pet_mood_cb.setCurrentIndex(max(0, self.pet_mood_cb.findData(mood)))
+            self.pet_mood_cb.blockSignals(False)
+            self.pet_edit.setText(c.get("pet_text") or PET_DEFAULT[mood])
             self.gap_sp.setValue(self.o.friend_gap())
             self.fedits = {}
             self.cur_uid = None
@@ -3270,6 +3288,12 @@ class SettingsWindow(QWidget):
             self._set_fur_color(col.name())
             self.fur_ck.setChecked(True)
 
+    def _pet_mood_changed(self, *_):
+        """반응을 바꾸면 기본 문구도 같이 바꿈 (직접 쓴 문구는 그대로)"""
+        mood = self.pet_mood_cb.currentData() or "love"
+        if self.pet_edit.text().strip() in ("",) + tuple(PET_DEFAULT.values()):
+            self.pet_edit.setText(PET_DEFAULT[mood])
+
     def _emoji_btn(self, edit):
         """문구 칸 옆 이모지 버튼 (윈도우 이모지 창(Win+.)으로 넣으면 동물 등 일부 이모지가 깨져서)"""
         b = QPushButton("😀")
@@ -3390,11 +3414,13 @@ class SettingsWindow(QWidget):
             o.set_status(self.status_edit.text())
             gt = self.greet_edit.text().strip()[:20] or "왔다!"
             ht = self.hifive_edit.text().strip()[:20] or "하이파이브!"
-            pt = self.pet_edit.text().strip()[:30] or "흥! 💢"
+            pm = self.pet_mood_cb.currentData() or "love"
+            pt = self.pet_edit.text().strip()[:30] or PET_DEFAULT[pm]
             c["pet_self_text"] = self.pet_self_edit.text().strip()[:30] or "헤헤 💕"
-            if (gt, ht, pt) != (c.get("greet_text") or "왔다!", c.get("hifive_text") or "하이파이브!", c.get("pet_text") or "흥! 💢"):
-                c["greet_text"], c["hifive_text"], c["pet_text"] = gt, ht, pt
-                o.net.set_texts(gt, ht, pt)
+            if (gt, ht, pt, pm) != (c.get("greet_text") or "왔다!", c.get("hifive_text") or "하이파이브!",
+                                    c.get("pet_text") or PET_DEFAULT[c.get("pet_mood", "love")], c.get("pet_mood", "love")):
+                c["greet_text"], c["hifive_text"], c["pet_text"], c["pet_mood"] = gt, ht, pt, pm
+                o.net.set_texts(gt, ht, pt, pm)
             c["share_typing"] = self.share_typing_ck.isChecked()
             c["cheer_text"] = self.cheer_edit.text().strip()[:40] or "화이팅!"
             vis = self.online_ck.isChecked()
@@ -3421,10 +3447,10 @@ class SettingsWindow(QWidget):
 
 
 class RingMenu(QWidget):
-    """캐릭터 위로 동그란 버튼이 부채꼴로 펼쳐지는 메뉴 (우클릭). 바깥을 누르면 닫힘"""
-    D = 46            # 버튼 지름
+    """캐릭터 머리 위로 동그란 버튼이 무지개처럼 펼쳐지는 메뉴 (우클릭). 바깥을 누르면 닫힘"""
+    STEP = 27.0       # 버튼 사이 각도
 
-    def __init__(self, center, items, title="", flipped=False, radius=90):
+    def __init__(self, center, items, title="", flipped=False, char_h=80.0, size=80):
         super().__init__(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -3434,9 +3460,12 @@ class RingMenu(QWidget):
         self.title = title
         self.hover = -1
         n = len(items)
-        R = radius
-        span = min(200.0, 38.0 * max(1, n - 1)) if n > 1 else 0.0
-        side = int(2 * (R + self.D) + 40)
+        self.D = D = int(max(30, min(42, size * 0.42)))            # 캐릭터 크기에 맞춘 버튼 지름
+        span = self.STEP * max(0, n - 1)
+        # center = 캐릭터 발(뒤집혔으면 머리) 가운데. 버튼이 캐릭터를 가리지 않고, 서로 겹치지 않게
+        R = max(char_h + D / 2 + 6, (D + 6) / math.radians(self.STEP) if n > 1 else 0)
+        self.R, self.flipped = R, flipped
+        side = int(2 * (R + D + 40))
         self.resize(side, side)
         scr = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
         ag = scr.geometry()
@@ -3492,15 +3521,17 @@ class RingMenu(QWidget):
             p.drawEllipse(r.adjusted(-big, -big, big, big))
             pm = emoji_pixmap(emo)
             if pm is not None:
-                s = D * 0.58 + big
+                s = D * 0.6 + big
                 p.drawPixmap(QRectF(q.x() - s / 2, q.y() - s / 2, s, s), pm, QRectF(pm.rect()))
         p.setOpacity(1.0)
         label = self.items[self.hover][1] if self.hover >= 0 else self.title
-        if label:                                      # 가운데에 지금 고른 버튼 이름
+        if label:                                      # 버튼 무지개 바깥(위)에 지금 고른 버튼 이름
             p.setFont(self.font_)
             fm = QFontMetrics(self.font_)
             w, h = fm.horizontalAdvance(label) + 18, fm.height() + 8
-            r = QRectF(self.c.x() - w / 2, self.c.y() - h / 2, w, h)
+            off = self.R + D / 2 + 6 + h / 2
+            cy = self.c.y() + off if self.flipped else self.c.y() - off
+            r = QRectF(self.c.x() - w / 2, cy - h / 2, w, h)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(60, 50, 42, 225))
             p.drawRoundedRect(r, h / 2, h / 2)
@@ -3509,7 +3540,7 @@ class RingMenu(QWidget):
 
 
 class RocketWindow(QWidget):
-    """10초 꾹 누르기 이스터에그: 캐릭터가 모니터 끝까지 슝 올라갔다가 내려옴"""
+    """5초 꾹 누르기 이스터에그: 캐릭터가 모니터 끝까지 슝 올라갔다가 내려옴"""
 
     def __init__(self, pm, x, y, edge, flipped, on_done):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
@@ -3624,6 +3655,95 @@ class ImageViewer(QWidget):
             super().keyPressEvent(e)
 
 
+class GalleryWindow(QWidget):
+    """대화창에서 주고받은 사진 모아보기 (최근 것부터). 누르면 크게 보기, 우클릭은 복사·저장"""
+    THUMB = 96
+
+    def __init__(self, title, uid, on_open, on_copy, on_save):
+        super().__init__(None, Qt.WindowType.Window)
+        self.setWindowTitle(f"{title} · 사진 모아보기")
+        self.uid, self.on_open, self.on_copy, self.on_save = uid, on_open, on_copy, on_save
+        self.resize(460, 520)
+        self.setStyleSheet("""
+            QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; font-size: 10pt; }
+            QListWidget { background: #ffffff; border: 1px solid #ddd6cc; border-radius: 10px; padding: 6px; }
+            QListWidget::item { border-radius: 6px; }
+            QListWidget::item:hover { background: #f0e9df; }
+            QListWidget::item:selected { background: #e6dfd4; color: #3a332c; }
+            QLabel#count { color: #9a8f82; }
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        self.info = QLabel("")
+        self.info.setObjectName("count")
+        lay.addWidget(self.info)
+        self.lw = QListWidget()
+        self.lw.setViewMode(QListWidget.ViewMode.IconMode)
+        self.lw.setIconSize(QSize(self.THUMB, self.THUMB))
+        self.lw.setGridSize(QSize(self.THUMB + 14, self.THUMB + 30))
+        self.lw.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.lw.setMovement(QListWidget.Movement.Static)
+        self.lw.setUniformItemSizes(True)
+        self.lw.setWordWrap(True)
+        self.lw.itemClicked.connect(lambda it: self.on_open(it.data(Qt.ItemDataRole.UserRole)))
+        self.lw.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.lw.customContextMenuRequested.connect(self._menu)
+        lay.addWidget(self.lw, 1)
+        self.refresh()
+
+    def refresh(self):
+        self.lw.clear()
+        seen = set()
+        n = 0
+        for m in reversed(load_history(self.uid)):          # 최근 사진부터
+            name = os.path.basename(str(m.get("img") or ""))
+            if not name or m.get("stk") or name in seen:      # 이모티콘은 빼고 사진·그림만
+                continue
+            path = os.path.join(CHAT_IMG_DIR, name)
+            rd = QImageReader(path)
+            size = rd.size()
+            if not size.isValid():
+                continue
+            seen.add(name)
+            k = min(1.0, self.THUMB / max(1, size.width(), size.height()))
+            rd.setScaledSize(QSize(max(1, int(size.width() * k)), max(1, int(size.height() * k))))
+            img = rd.read()
+            if img.isNull():
+                continue
+            canvas = QPixmap(self.THUMB, self.THUMB)          # 가운데 맞춰 정사각형 칸에
+            canvas.fill(Qt.GlobalColor.transparent)
+            p = QPainter(canvas)
+            p.drawImage((self.THUMB - img.width()) // 2, (self.THUMB - img.height()) // 2, img)
+            p.end()
+            try:
+                when = datetime.datetime.fromtimestamp(float(m.get("t") or 0)).strftime("%m/%d %H:%M")
+            except (OverflowError, OSError, ValueError):
+                when = ""
+            it = QListWidgetItem(QIcon(canvas), ("나 · " if m.get("me") else "") + when)
+            it.setData(Qt.ItemDataRole.UserRole, name)
+            it.setToolTip("누르면 크게 보기 · 우클릭: 복사·저장")
+            self.lw.addItem(it)
+            n += 1
+        self.info.setText(f"사진 {n}장" if n else "아직 주고받은 사진이 없어요")
+
+    def _menu(self, pos):
+        it = self.lw.itemAt(pos)
+        if it is None:
+            return
+        name = it.data(Qt.ItemDataRole.UserRole)
+        m = QMenu(self)
+        m.addAction("크게 보기").triggered.connect(lambda: self.on_open(name))
+        m.addAction("복사").triggered.connect(lambda: self.on_copy(name))
+        m.addAction("저장…").triggered.connect(lambda: self.on_save(name))
+        m.exec(self.lw.viewport().mapToGlobal(pos))
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(e)
+
+
 class ChatWindow(QWidget):
     """친구와의 대화창: 지난 대화 기록, 이모티콘, 글자 수 표시"""
 
@@ -3712,7 +3832,12 @@ class ChatWindow(QWidget):
         find.setText("🔍")
         find.setToolTip("대화 검색")
         find.clicked.connect(self._open_search)
+        gal = QToolButton()
+        gal.setText("🗂️")
+        gal.setToolTip("사진 모아보기")
+        gal.clicked.connect(self._open_gallery)
         row.addWidget(find)
+        row.addWidget(gal)
         row.addWidget(pic)
         row.addWidget(self.input, 1)
         row.addWidget(self.count)
@@ -3937,6 +4062,22 @@ class ChatWindow(QWidget):
         self._viewer.show()
         self._viewer.raise_()
         self._viewer.activateWindow()
+
+    def _open_gallery(self):
+        f = self.owner.friends.get(self.uid)
+        g = getattr(self, "_gallery", None)
+        try:
+            if g is not None and g.isVisible():
+                g.refresh()
+                g.raise_()
+                g.activateWindow()
+                return
+        except RuntimeError:            # 이미 닫혀 지워진 창
+            pass
+        self._gallery = GalleryWindow(f.name if f else "", self.uid, self._show_image,
+                                      self._copy_image, self._save_image)
+        self._gallery.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._gallery.show()
 
     # ---- 대화 검색
     def _open_search(self):
@@ -4739,21 +4880,25 @@ class Gomrami(QWidget):
             self.pet(s)
 
     def _hold_step(self, tok, fire):
-        if tok is not getattr(self, "_hold_tok", None) or not self._press or self._dragging \
-                or self._press[0] is not self.me:
+        if tok is not getattr(self, "_hold_tok", None) or not self._press or self._dragging:
             return
+        s = self._press[0]
         if not fire:
-            self.me.start_motion("charge", HOLD_LAUNCH_MS / 2000)
+            s.start_motion("charge", HOLD_LAUNCH_MS / 2000)
             return
         self._launched = True
         self._hold_tok = None
-        self.me.motion = None
-        self.me.settle()
-        self.launch(self.me)
-        if self.net and self.net.visible:             # 친구 화면에서도 슝
+        s.motion = None
+        s.settle()
+        self.launch(s)
+        if not (self.net and self.net.visible):
+            return
+        if s is self.me:                              # 내 캐릭터 → 친구 화면에서도 슝
             for uid, fs in self.friends.items():
                 if fs.online:
                     self.net.send_event(uid, "launch")
+        elif s.uid and s.online:                      # 친구 캐릭터 → 그 친구 화면에서도 자기 캐릭터가 슝
+            self.net.send_event(s.uid, "launch_you")
 
     def launch(self, s):
         """캐릭터가 모니터 끝까지 슝 올라갔다가 내려옴"""
@@ -4779,10 +4924,13 @@ class Gomrami(QWidget):
         s.launching = True
         self.update()
         s._rocket = RocketWindow(pm, g.x(), g.y(), edge, self.flipped, done)
-        self.sound(self.cfg.get("click_sound"))
+        if s is self.me:                         # 발사 소리 = 메시지 도착 소리 (친구 캐릭터는 그 친구 소리)
+            self.sound(self.cfg.get("message_sound") or self.cfg.get("click_sound"))
+        else:
+            self.sound(self.friend_sound(s, "msg"))
 
     def pet(self, s, remote_name=None):
-        """내 캐릭터를 쓰다듬으면 좋아하고, 친구 캐릭터를 쓰다듬으면 화냄 (친구 화면에서도 화냄)"""
+        """내 캐릭터를 쓰다듬으면 좋아함. 친구 캐릭터는 그 친구가 정한 반응(기본 좋아함, 화냄 가능)"""
         if s is self.me and not remote_name:
             s.start_motion("happy", 1.0)
             self.burst(s, ("💕", "💗"), 3)
@@ -4790,14 +4938,20 @@ class Gomrami(QWidget):
                 self._pet_bubble_at = time.time()
                 s.set_bubble(nl(self.cfg.get("pet_self_text") or "헤헤 💕"), 2500, queue=True)
             return
-        s.start_motion("angry", 1.0)
-        self.burst(s, ("💢", "💢", "😤"), 3)
+        mood = self.cfg.get("pet_mood") if remote_name else getattr(s, "pet_mood", "love")
+        mood = mood if mood in PET_DEFAULT else "love"
+        if mood == "angry":
+            s.start_motion("angry", 1.0)
+            self.burst(s, ("💢", "💢", "😤"), 3)
+        else:
+            s.start_motion("happy", 1.0)
+            self.burst(s, ("💕", "💗"), 3)
         if time.time() - self._pet_bubble_at > 5:
             self._pet_bubble_at = time.time()
             if remote_name:                    # 친구가 내 캐릭터를 쓰다듬음 → 내가 정한 문구
-                text = f"{remote_name}의 쓰담쓰담\n" + nl(self.cfg.get("pet_text") or "흥! 💢")
+                text = f"{remote_name}의 쓰담쓰담\n" + nl(self.cfg.get("pet_text") or PET_DEFAULT[mood])
             else:                              # 내가 친구 캐릭터를 쓰다듬음 → 친구가 정한 문구
-                text = nl(getattr(s, "pet_text", "") or "흥! 💢")
+                text = nl(getattr(s, "pet_text", "") or PET_DEFAULT[mood])
             s.set_bubble(text, 2500, queue=True)
         if remote_name:
             return
@@ -5444,11 +5598,10 @@ class Gomrami(QWidget):
             self._dragging = False
             self._launched = False
             s.press()
-            if s is self.me:                  # 꾹 누르고 있으면: 5초 뒤 부르르, 10초 뒤 발사
-                tok = object()
-                self._hold_tok = tok
-                QTimer.singleShot(HOLD_LAUNCH_MS // 2, lambda: self._hold_step(tok, False))
-                QTimer.singleShot(HOLD_LAUNCH_MS, lambda: self._hold_step(tok, True))
+            tok = object()                    # 꾹 누르고 있으면: 2.5초 뒤 부르르, 5초 뒤 발사 (친구 캐릭터도)
+            self._hold_tok = tok
+            QTimer.singleShot(HOLD_LAUNCH_MS // 2, lambda: self._hold_step(tok, False))
+            QTimer.singleShot(HOLD_LAUNCH_MS, lambda: self._hold_step(tok, True))
         elif e.button() == Qt.MouseButton.RightButton:
             self._show_menu(s)
 
@@ -5539,7 +5692,9 @@ class Gomrami(QWidget):
     # ---- 메뉴
     def _show_menu(self, s):
         """우클릭: 캐릭터 위로 동그란 버튼 메뉴"""
-        center = self.mapToGlobal(s.image_rect().center().toPoint())
+        ir = s.image_rect()
+        foot = QPointF(ir.center().x(), ir.top() if self.flipped else ir.bottom())
+        center = self.mapToGlobal(foot.toPoint())
         on = bool(self.net and self.net.visible)
         if s is self.me:
             left = self.focus_left(self.me)
@@ -5562,8 +5717,7 @@ class Gomrami(QWidget):
                 ("➕", "더보기", lambda s=s: self._show_list_menu(s), True),
             ]
             title = f"{s.name} · {self.title_for(lv)} Lv.{lv}"
-        r = max(78, int(s.size * 0.8) + 34)
-        self._ring = RingMenu(center, items, title, self.flipped, r)
+        self._ring = RingMenu(center, items, title, self.flipped, ir.height(), s.size)
         self._ring.show()
 
     def _chat_pick(self):
@@ -6158,7 +6312,8 @@ class Gomrami(QWidget):
             self._sleep_sent = None
             self._update_sleep()
             self.net.set_texts(self.cfg.get("greet_text") or "왔다!", self.cfg.get("hifive_text") or "하이파이브!",
-                               self.cfg.get("pet_text") or "흥! 💢")
+                               self.cfg.get("pet_text") or PET_DEFAULT[self.cfg.get("pet_mood", "love")],
+                               self.cfg.get("pet_mood", "love"))
             self.net.set_fur(self.my_fur())
             self.net.set_stickers(self.my_stickers_payload())
             self.net.set_avatar(self.my_avatar_b64())
@@ -6202,6 +6357,7 @@ class Gomrami(QWidget):
             s.greet_text = info.get("greet") or ""
             s.hifive_text = info.get("hifive") or ""
             s.pet_text = info.get("pet") or ""
+            s.pet_mood = info.get("petm") or "love"
             s.sounds = info.get("sounds") or {}
             s.click_emoji = info.get("emoji")
             s.fur = info.get("fur")
@@ -6326,6 +6482,9 @@ class Gomrami(QWidget):
                     elif ev == "launch":                               # 친구 캐릭터가 슝 발사
                         if self._fresh(m, 15000):
                             self.launch(s)
+                    elif ev == "launch_you":                           # 친구가 내 캐릭터를 꾹 눌러 발사
+                        if self._fresh(m, 15000):
+                            self.launch(self.me)
                     elif ev == "cheer":                                # 친구의 응원
                         if self._fresh(m, GREET_FRESH_MS):
                             self.me.boing()

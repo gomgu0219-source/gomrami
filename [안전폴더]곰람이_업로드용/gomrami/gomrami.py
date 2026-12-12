@@ -52,7 +52,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.27"
+APP_VERSION = "1.0.28"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -89,7 +89,7 @@ WRAP_FLAGS = Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value
 STATUS_MAX = 30            # 상태 메시지 최대 글자 수
 HIFIVE_WINDOW = 5.0        # 서로 이 초 안에 누르면 하이파이브
 GREET_FRESH_MS = 120_000   # 이보다 오래된 '켜짐' 알림에는 인사 안 함 (꺼져 있는 동안 쌓인 것)
-WAKE_MINUTES = 30          # 밤에 눌러서 깨우면 이만큼 깨어 있음
+WAKE_MINUTES = 10          # 밤에 눌러서 깨우면 이만큼 깨어 있음
 TAP_COUNT, TAP_WINDOW = 6, 2.0   # 2초 안에 6번 우다다 누르면 어지러워함
 WEATHER_REFRESH_MS = 30 * 60 * 1000
 WEATHER_HOVER_DEFAULT = "{이모지} {기온}° {날씨} · {시각}"            # 캐릭터에 마우스를 올리면 뜨는 문구 (친구에게도)
@@ -2634,7 +2634,7 @@ class SettingsWindow(QWidget):
         pv_sleep.setObjectName("light")
         pv_sleep.clicked.connect(self.o.preview_sleep)
         f.addRow("조는 시간", _row(self.night_from, QLabel("부터"), self.night_to, QLabel("까지"), "stretch", pv_sleep))
-        f.addRow("", _hint("24시간제예요. 예) 23시부터 7시까지처럼 자정을 넘겨도 돼요. 졸 때 누르면 깨서 30분 동안 깨어 있어요.\n"
+        f.addRow("", _hint("24시간제예요. 예) 23시부터 7시까지처럼 자정을 넘겨도 돼요. 졸 때 누르면 깨서 10분 동안 깨어 있어요.\n"
                            "조는 모습은 친구 화면에도 보여요."))
         self.dizzy_edit = QLineEdit()
         self.dizzy_edit.setMaxLength(30)
@@ -3613,7 +3613,7 @@ class Gomrami(QWidget):
         self._hf_sent = {}          # 친구 uid -> 내가 마지막으로 누른 시각 (하이파이브)
         self._hf_recv = {}          # 친구 uid -> 친구가 마지막으로 나를 누른 시각
         self._hf_last = {}
-        self._awake_until = 0.0     # 밤에 눌러서 깨운 시각 + 30분
+        self._awake_until = 0.0     # 밤에 눌러서 깨운 시각 + 10분
         self._preview_sleep_until = 0.0   # 설정 창 '미리보기'로 잠깐 조는 중
         self._taps = []                   # 내 곰람이를 누른 시각들 (연타 확인)
         self._kb_count = 0                # 친구에게 보낼 키보드 친 횟수
@@ -4601,7 +4601,7 @@ class Gomrami(QWidget):
             return
         s.release()
         self.spawn_emoji(s)
-        if s is self.me and s.sleeping:               # 밤에 졸고 있으면 깨우기 (30분 동안)
+        if s is self.me and s.sleeping:               # 밤에 졸고 있으면 깨우기 (10분 동안)
             self._awake_until = time.time() + WAKE_MINUTES * 60
             self._preview_sleep_until = 0.0
             self._update_sleep()

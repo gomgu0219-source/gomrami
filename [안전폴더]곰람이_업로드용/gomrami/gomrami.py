@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.36"
+APP_VERSION = "1.0.37"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -740,6 +740,13 @@ def _qt_emoji_pixmap(text, px=96):
     p.end()
     pm = QPixmap.fromImage(img)
     return None if pm.isNull() else pm
+
+
+def fit_rect(pm, r):
+    """그림 비율을 지키면서 r 칸 가운데에 맞춘 자리 (이모지가 찌그러지지 않게)"""
+    w, h = max(1, pm.width()), max(1, pm.height())
+    k = min(r.width() / w, r.height() / h)
+    return QRectF(r.center().x() - w * k / 2, r.center().y() - h * k / 2, w * k, h * k)
 
 
 def emoji_pixmap(text):
@@ -3554,7 +3561,7 @@ class RingMenu(QWidget):
             pm = emoji_pixmap(emo)
             if pm is not None:
                 s = D * 0.6 + big
-                p.drawPixmap(QRectF(q.x() - s / 2, q.y() - s / 2, s, s), pm, QRectF(pm.rect()))
+                p.drawPixmap(fit_rect(pm, QRectF(q.x() - s / 2, q.y() - s / 2, s, s)), pm, QRectF(pm.rect()))
         p.setOpacity(1.0)
         label = self.items[self.hover][1] if self.hover >= 0 else self.title
         if label:                                      # 버튼 무지개 바깥(위)에 지금 고른 버튼 이름
@@ -3631,7 +3638,7 @@ class RocketWindow(QWidget):
                 ty = (y - sz) if not self.flipped else (y + h)
             if phase == "top":
                 ty = y - sz * 0.8 if not self.flipped else y + h
-            p.drawPixmap(QRectF(self.pad + w / 2 - sz / 2, ty, sz, sz), pm, QRectF(pm.rect()))
+            p.drawPixmap(fit_rect(pm, QRectF(self.pad + w / 2 - sz / 2, ty, sz, sz)), pm, QRectF(pm.rect()))
 
 
 class ImageViewer(QWidget):
@@ -4841,7 +4848,7 @@ class Gomrami(QWidget):
             r = self.cake_rect(s)
             pm = emoji_pixmap("🎂") if r is not None else None
             if pm is not None:
-                p.drawPixmap(r, pm, QRectF(pm.rect()))
+                p.drawPixmap(fit_rect(pm, r), pm, QRectF(pm.rect()))
 
     def _check_birthdays(self):
         """생일인 날 처음 한 번: 축하 말풍선 + 🎉"""

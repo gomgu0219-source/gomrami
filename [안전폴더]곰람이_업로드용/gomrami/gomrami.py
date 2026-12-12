@@ -36,7 +36,7 @@ from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QEvent, QIODevice
                             QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader, QMovie,
                            QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion, QTextCharFormat, QTextCursor,
-                           QTextDocument)
+                           QTextDocument, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
                                QSlider, QSpinBox, QStackedWidget, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout,
@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.32"
+APP_VERSION = "1.0.33"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -93,6 +93,7 @@ WRAP_FLAGS = Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value
 STATUS_MAX = 30            # 상태 메시지 최대 글자 수
 HIFIVE_WINDOW = 5.0        # 서로 이 초 안에 누르면 하이파이브
 GREET_FRESH_MS = 120_000   # 이보다 오래된 '켜짐' 알림에는 인사 안 함 (꺼져 있는 동안 쌓인 것)
+HOLD_LAUNCH_MS = 10_000          # 내 캐릭터를 10초 꾹 누르면 위로 발사 (이스터에그)
 PET_REVERSALS, PET_WINDOW = 4, 1.5   # 1.5초 안에 마우스를 좌우로 4번 문지르면 쓰다듬기
 TAP_COUNT, TAP_WINDOW = 6, 2.0   # 2초 안에 6번 우다다 누르면 어지러워함
 WEATHER_REFRESH_MS = 30 * 60 * 1000
@@ -2293,6 +2294,7 @@ class Sprite(QObject):
         self.bday = ""               # 친구 생일 "MM-DD"
         self.focus_end = 0           # 집중 끝나는 서버 시각(ms), 0이면 집중 안 함
         self.lean = 0                # 같이 잘 때 기대는 방향 (-1 왼쪽, 1 오른쪽)
+        self.launching = False       # 위로 발사 중 (따로 띄운 창에서 그림)
         self.motion = None           # (종류, 시작 시각, 길이, 방향) — 인사·하이파이브
         self.sleeping = False        # 밤 모드로 조는 중
         self.size = size
@@ -2445,6 +2447,9 @@ class Sprite(QObject):
             elif kind == "wave":          # 손 흔들듯 좌우로 갸웃갸웃 + 살짝 폴짝
                 rot = 14 * math.sin(k * math.pi * 6) * (1 - k)
                 up = self.size * 0.08 * abs(math.sin(k * math.pi * 3))
+            elif kind == "charge":        # 꾹 누르는 중: 점점 세게 부르르 (발사 준비)
+                dx = self.size * 0.05 * k * math.sin(now * 70)
+                rot = 3 * k * math.sin(now * 55)
             elif kind == "angry":         # 친구 캐릭터 쓰다듬기: 부들부들 화냄
                 dx = self.size * 0.06 * math.sin(k * math.pi * 18) * (1 - k * 0.5)
                 up = self.size * 0.06 * abs(math.sin(k * math.pi * 3))
@@ -2470,6 +2475,8 @@ class Sprite(QObject):
         return rot, dx, up
 
     def paint(self, p):
+        if self.launching:
+            return
         dw, dh = self.draw_size()
         sq = max(-0.35, min(0.3, self.squash + self.w.breath(self)))
         w, h = dw * (1 + sq * 0.6), dh * (1 - sq)
@@ -3411,6 +3418,157 @@ class SettingsWindow(QWidget):
         except Exception as ex:
             log(f"설정 저장 실패: {ex}")
         super().closeEvent(e)
+
+
+class RingMenu(QWidget):
+    """캐릭터 위로 동그란 버튼이 부채꼴로 펼쳐지는 메뉴 (우클릭). 바깥을 누르면 닫힘"""
+    D = 46            # 버튼 지름
+
+    def __init__(self, center, items, title="", flipped=False, radius=90):
+        super().__init__(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setMouseTracking(True)
+        self.items = items              # [(이모지, 이름, 할 일, 누를 수 있음)]
+        self.title = title
+        self.hover = -1
+        n = len(items)
+        R = radius
+        span = min(200.0, 38.0 * max(1, n - 1)) if n > 1 else 0.0
+        side = int(2 * (R + self.D) + 40)
+        self.resize(side, side)
+        scr = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
+        ag = scr.geometry()
+        x = min(max(ag.left(), center.x() - side // 2), ag.right() - side)
+        y = min(max(ag.top(), center.y() - side // 2), ag.bottom() - side)
+        self.move(x, y)
+        c = QPointF(center.x() - x, center.y() - y)
+        self.c = c
+        self.pos_ = []
+        for i in range(n):
+            ang = math.radians(90 + span / 2 - (span / (n - 1)) * i) if n > 1 else math.radians(90)
+            dy = R * math.sin(ang)
+            self.pos_.append(QPointF(c.x() + R * math.cos(ang), c.y() + (dy if flipped else -dy)))
+        self.font_ = QFont()
+        self.font_.setFamilies(["Malgun Gothic", "Apple SD Gothic Neo", "Segoe UI Emoji", "sans-serif"])
+        self.font_.setPointSize(9)
+        self.font_.setBold(True)
+
+    def _at(self, pt):
+        for i, q in enumerate(self.pos_):
+            if (pt.x() - q.x()) ** 2 + (pt.y() - q.y()) ** 2 <= (self.D / 2 + 3) ** 2:
+                return i
+        return -1
+
+    def mouseMoveEvent(self, e):
+        h = self._at(e.position())
+        if h != self.hover:
+            self.hover = h
+            self.update()
+
+    def mousePressEvent(self, e):
+        i = self._at(e.position())
+        self.close()
+        if i >= 0 and self.items[i][3]:
+            QTimer.singleShot(0, self.items[i][2])
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.close()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+                         | QPainter.RenderHint.TextAntialiasing)
+        D = self.D
+        for i, (emo, _name, _fn, ok) in enumerate(self.items):
+            q = self.pos_[i]
+            r = QRectF(q.x() - D / 2, q.y() - D / 2, D, D)
+            p.setOpacity(1.0 if ok else 0.4)
+            p.setPen(QPen(QColor(90, 75, 62, 200), 2.0))
+            p.setBrush(QColor("#fff7e8") if i == self.hover and ok else QColor(255, 255, 255, 245))
+            big = 4 if i == self.hover and ok else 0
+            p.drawEllipse(r.adjusted(-big, -big, big, big))
+            pm = emoji_pixmap(emo)
+            if pm is not None:
+                s = D * 0.58 + big
+                p.drawPixmap(QRectF(q.x() - s / 2, q.y() - s / 2, s, s), pm, QRectF(pm.rect()))
+        p.setOpacity(1.0)
+        label = self.items[self.hover][1] if self.hover >= 0 else self.title
+        if label:                                      # 가운데에 지금 고른 버튼 이름
+            p.setFont(self.font_)
+            fm = QFontMetrics(self.font_)
+            w, h = fm.horizontalAdvance(label) + 18, fm.height() + 8
+            r = QRectF(self.c.x() - w / 2, self.c.y() - h / 2, w, h)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(60, 50, 42, 225))
+            p.drawRoundedRect(r, h / 2, h / 2)
+            p.setPen(QColor("white"))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter.value, label)
+
+
+class RocketWindow(QWidget):
+    """10초 꾹 누르기 이스터에그: 캐릭터가 모니터 끝까지 슝 올라갔다가 내려옴"""
+
+    def __init__(self, pm, x, y, edge, flipped, on_done):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput
+                         | Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.pm, self.on_done, self.flipped = pm, on_done, flipped
+        pad = int(pm.width() * 0.6) + 10
+        top, bottom = (edge, y + pm.height()) if not flipped else (y, edge)
+        self.setGeometry(int(x - pad), int(top), int(pm.width() + 2 * pad), int(max(pm.height() + 1, bottom - top)))
+        self.pad = pad
+        self.home = y - top                      # 원래 자리 (창 안 좌표)
+        self.far = 0 if not flipped else (bottom - top - pm.height())
+        self.t0 = time.monotonic()
+        self.timer = QTimer(self)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self.update)
+        self.timer.start()
+        self.show()
+
+    UP, HOLD, DOWN = 0.75, 0.35, 0.9
+
+    def pos_y(self, t):
+        if t < self.UP:                                  # 슝~ 올라감 (점점 느려지며)
+            k = 1 - (1 - t / self.UP) ** 3
+            return self.home + (self.far - self.home) * k, "up"
+        t -= self.UP
+        if t < self.HOLD:                                # 꼭대기에서 잠깐 대롱대롱
+            return self.far + (3 + math.sin(t * 30) * 3) * (-1 if self.flipped else 1), "top"
+        t -= self.HOLD
+        if t < self.DOWN:                                # 쭉 떨어짐
+            k = (t / self.DOWN) ** 2
+            return self.far + (self.home - self.far) * k, "down"
+        return None, "end"
+
+    def paintEvent(self, _):
+        t = time.monotonic() - self.t0
+        y, phase = self.pos_y(t)
+        if y is None:
+            self.timer.stop()
+            self.close()
+            QTimer.singleShot(0, self.on_done)
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        w, h = self.pm.width(), self.pm.height()
+        p.drawPixmap(QRectF(self.pad, y, w, h), self.pm, QRectF(self.pm.rect()))
+        trail = {"up": "🔥", "top": "💫", "down": "💨"}[phase]
+        pm = emoji_pixmap(trail)
+        if pm is not None:
+            sz = max(18.0, w * 0.4)
+            ty = (y + h) if not self.flipped else (y - sz)
+            if phase == "down":
+                ty = (y - sz) if not self.flipped else (y + h)
+            if phase == "top":
+                ty = y - sz * 0.8 if not self.flipped else y + h
+            p.drawPixmap(QRectF(self.pad + w / 2 - sz / 2, ty, sz, sz), pm, QRectF(pm.rect()))
 
 
 class ImageViewer(QWidget):
@@ -4580,6 +4738,49 @@ class Gomrami(QWidget):
             st["rev"] = []
             self.pet(s)
 
+    def _hold_step(self, tok, fire):
+        if tok is not getattr(self, "_hold_tok", None) or not self._press or self._dragging \
+                or self._press[0] is not self.me:
+            return
+        if not fire:
+            self.me.start_motion("charge", HOLD_LAUNCH_MS / 2000)
+            return
+        self._launched = True
+        self._hold_tok = None
+        self.me.motion = None
+        self.me.settle()
+        self.launch(self.me)
+        if self.net and self.net.visible:             # 친구 화면에서도 슝
+            for uid, fs in self.friends.items():
+                if fs.online:
+                    self.net.send_event(uid, "launch")
+
+    def launch(self, s):
+        """캐릭터가 모니터 끝까지 슝 올라갔다가 내려옴"""
+        if s.launching or s.slot.isNull() or self._fs_hidden:
+            return
+        dw, dh = s.draw_size()
+        pm = s.scaled.scaled(max(1, int(dw)), max(1, int(dh)), Qt.AspectRatioMode.IgnoreAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        if self.flipped:
+            pm = pm.transformed(QTransform().scale(1, -1))
+        ir = s.image_rect()
+        g = self.mapToGlobal(ir.topLeft().toPoint())
+        scr = QGuiApplication.screenAt(self.mapToGlobal(ir.center().toPoint())) or QGuiApplication.primaryScreen()
+        sg = scr.geometry()
+        edge = sg.top() if not self.flipped else sg.bottom()
+
+        def done(s=s):
+            s.launching = False
+            s.boing()
+            self.burst(s, ("💨", "✨"), 4)
+            self.update()
+
+        s.launching = True
+        self.update()
+        s._rocket = RocketWindow(pm, g.x(), g.y(), edge, self.flipped, done)
+        self.sound(self.cfg.get("click_sound"))
+
     def pet(self, s, remote_name=None):
         """내 캐릭터를 쓰다듬으면 좋아하고, 친구 캐릭터를 쓰다듬으면 화냄 (친구 화면에서도 화냄)"""
         if s is self.me and not remote_name:
@@ -5241,7 +5442,13 @@ class Gomrami(QWidget):
         if e.button() == Qt.MouseButton.LeftButton:
             self._press = (s, e.globalPosition(), self.anchor["cx"])
             self._dragging = False
+            self._launched = False
             s.press()
+            if s is self.me:                  # 꾹 누르고 있으면: 5초 뒤 부르르, 10초 뒤 발사
+                tok = object()
+                self._hold_tok = tok
+                QTimer.singleShot(HOLD_LAUNCH_MS // 2, lambda: self._hold_step(tok, False))
+                QTimer.singleShot(HOLD_LAUNCH_MS, lambda: self._hold_step(tok, True))
         elif e.button() == Qt.MouseButton.RightButton:
             self._show_menu(s)
 
@@ -5287,6 +5494,12 @@ class Gomrami(QWidget):
             return
         s = self._press[0]
         self._press = None
+        self._hold_tok = None
+        if s.motion and s.motion[0] == "charge":
+            s.motion = None
+        if getattr(self, "_launched", False):        # 발사했으면 평소 누르기 반응은 안 함
+            self._launched = False
+            return
         if self._dragging:
             self._dragging = False
             self.unsetCursor()
@@ -5325,6 +5538,52 @@ class Gomrami(QWidget):
 
     # ---- 메뉴
     def _show_menu(self, s):
+        """우클릭: 캐릭터 위로 동그란 버튼 메뉴"""
+        center = self.mapToGlobal(s.image_rect().center().toPoint())
+        on = bool(self.net and self.net.visible)
+        if s is self.me:
+            left = self.focus_left(self.me)
+            items = [
+                ("⚙️", "설정", lambda: self.open_settings(), True),
+                ("💬", "대화", self._chat_pick, bool(self.friends)),
+                ("📝", "상태 메시지", self._edit_status, bool(self.net)),
+                ("🔥", "집중 그만" if left > 0 else "집중 시작", (lambda: self.stop_focus()) if left > 0 else self.start_focus, True),
+                ("📋", "친구 코드 복사", self._copy_code, bool(self.net)),
+                ("➕", "더보기", lambda: self._show_list_menu(s), True),
+            ]
+            title = self.cfg.get("name") or APP_NAME
+        else:
+            lv = self.level_for(int(self.friendship(s.uid)["p"]))
+            items = [
+                ("💬", "대화", lambda s=s: self.open_chat(s), True),
+                ("📣", "응원하기", lambda s=s: self.cheer(s), on),
+                ("👉", "콕 찌르기", lambda s=s: self._poke_from_menu(s), on),
+                ("⚙️", "이 친구 설정", lambda s=s: self.open_settings("friends", s.uid), True),
+                ("➕", "더보기", lambda s=s: self._show_list_menu(s), True),
+            ]
+            title = f"{s.name} · {self.title_for(lv)} Lv.{lv}"
+        r = max(78, int(s.size * 0.8) + 34)
+        self._ring = RingMenu(center, items, title, self.flipped, r)
+        self._ring.show()
+
+    def _chat_pick(self):
+        """대화: 친구가 한 명이면 바로, 여러 명이면 고르기 (안 읽은 친구가 맨 위)"""
+        fr = sorted(self.friends.values(), key=lambda x: (-int(self.cfg["unread"].get(x.uid, 0) or 0), x.name))
+        if len(fr) == 1:
+            self.open_chat(fr[0])
+            return
+        m = QMenu(self)
+        for f in fr:
+            n = int(self.cfg["unread"].get(f.uid, 0) or 0)
+            m.addAction(f"{f.name}" + (f"  ({n})" if n else "")).triggered.connect(lambda *_, f=f: self.open_chat(f))
+        m.exec(QCursor.pos())
+
+    def _poke_from_menu(self, s):
+        if self.net and s.uid:
+            self.net.poke(s.uid, self.cfg.get("poke_text") or "콕!")
+            s.boing()
+
+    def _show_list_menu(self, s):
         m = QMenu(self)
         if s is self.me:
             m.addAction("설정…").triggered.connect(lambda *_: self.open_settings())
@@ -6064,6 +6323,9 @@ class Gomrami(QWidget):
                         if self._fresh(m, 15000):
                             self.pet(self.me, remote_name=s.name)
                             self.add_friendship(f, 2)
+                    elif ev == "launch":                               # 친구 캐릭터가 슝 발사
+                        if self._fresh(m, 15000):
+                            self.launch(s)
                     elif ev == "cheer":                                # 친구의 응원
                         if self._fresh(m, GREET_FRESH_MS):
                             self.me.boing()

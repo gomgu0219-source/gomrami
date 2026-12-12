@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.30"
+APP_VERSION = "1.0.31"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -2442,6 +2442,10 @@ class Sprite(QObject):
             elif kind == "wave":          # 손 흔들듯 좌우로 갸웃갸웃 + 살짝 폴짝
                 rot = 14 * math.sin(k * math.pi * 6) * (1 - k)
                 up = self.size * 0.08 * abs(math.sin(k * math.pi * 3))
+            elif kind == "angry":         # 친구 캐릭터 쓰다듬기: 부들부들 화냄
+                dx = self.size * 0.06 * math.sin(k * math.pi * 18) * (1 - k * 0.5)
+                up = self.size * 0.06 * abs(math.sin(k * math.pi * 3))
+                rot = 4 * math.sin(k * math.pi * 18)
             elif kind == "happy":         # 쓰다듬기: 좋아서 살랑살랑
                 rot = 8 * math.sin(k * math.pi * 4) * (1 - k)
                 up = self.size * 0.05 * abs(math.sin(k * math.pi * 4))
@@ -4033,7 +4037,7 @@ class Gomrami(QWidget):
         QTimer.singleShot(15000, self._auto_check_update)
         self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self._auto_check_update)
-        self.update_timer.start(12 * 3600 * 1000)
+        self.update_timer.start(10 * 60 * 1000)          # 켜져 있는 동안 10분마다 새 버전 확인
         self.keyhook = KeyHook(self._on_key)
         self._apply_type_bounce()
 
@@ -4562,12 +4566,18 @@ class Gomrami(QWidget):
             self.pet(s)
 
     def pet(self, s, remote_name=None):
-        s.start_motion("happy", 1.0)
-        self.burst(s, ("💕", "💗"), 3)
+        """내 캐릭터를 쓰다듬으면 좋아하고, 친구 캐릭터를 쓰다듬으면 화냄 (친구 화면에서도 화냄)"""
+        if s is self.me and not remote_name:
+            s.start_motion("happy", 1.0)
+            self.burst(s, ("💕", "💗"), 3)
+            return
+        s.start_motion("angry", 1.0)
+        self.burst(s, ("💢", "💢", "😤"), 3)
+        if time.time() - self._pet_bubble_at > 5:
+            self._pet_bubble_at = time.time()
+            text = f"{remote_name}의 쓰담쓰담… 흥! 💢" if remote_name else "흥! 💢"
+            s.set_bubble(text, 2500, queue=True)
         if remote_name:
-            if time.time() - self._pet_bubble_at > 5:
-                self._pet_bubble_at = time.time()
-                s.set_bubble(f"{remote_name}의 쓰담쓰담 💕", 2500, queue=True)
             return
         if s is not self.me and self.net and s.uid and time.time() - self._pet_sent.get(s.uid, 0) > 3:
             self._pet_sent[s.uid] = time.time()
@@ -5360,12 +5370,13 @@ class Gomrami(QWidget):
         """대화창·설정 창을 쓰는 중이면 닫을 때까지 기다렸다가 바꿈"""
         if not self._update_path:
             return
-        busy = any(w.isVisible() for w in self.chats.values()) or \
-            (self.settings_win is not None and self.settings_win.isVisible()) or self.alarm_active()
+        # 알람이 울리는 중이거나 대화창에 쓰던 글이 있을 때만 기다림 (창이 열려 있어도 바꿈)
+        busy = self.alarm_active() or self._dragging or \
+            any(w.isVisible() and w.input.text().strip() for w in self.chats.values())
         if getattr(self, "_update_now", False):     # '지금 확인'을 눌렀으면 바로 바꿈
             busy = False
-            if self.settings_win is not None and self.settings_win.isVisible():
-                self.settings_win.apply()
+        if not busy and self.settings_win is not None and self.settings_win.isVisible():
+            self.settings_win.apply()                # 설정 창이 열려 있으면 저장하고 바꿈
         if busy:
             QTimer.singleShot(60000, self._apply_update_when_idle)
             return

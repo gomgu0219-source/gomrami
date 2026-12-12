@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.29"
+APP_VERSION = "1.0.30"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -76,6 +76,9 @@ LOCK_PATH = os.path.join(DATA_DIR, "gomrami.lock")
 HISTORY_DIR = os.path.join(DATA_DIR, "history")
 CHAT_IMG_DIR = os.path.join(HISTORY_DIR, "images")   # 대화창에서 주고받은 그림
 STICKER_DIR = os.path.join(DATA_DIR, "stickers")     # 내가 만든 이모티콘
+AVATAR_DIR = os.path.join(DATA_DIR, "avatars")       # 프사 (내 것 me.png, 친구 것 uid.png)
+MY_AVATAR = os.path.join(AVATAR_DIR, "me.png")
+AVATAR_SIDE = 128
 PRESET_DIR = os.path.join(DATA_DIR, "presets")       # 저장해 둔 캐릭터 (그림·소리·설정 묶음)
 PRESET_FILE_KEYS = ("image", "chime_sound", "click_sound", "message_sound", "send_msg_sound", "friend_click_sound")
 PRESET_VALUE_KEYS = ("size", "chime_text", "chime_count", "volume", "click_emoji", "breathe", "type_bounce", "poke_text",
@@ -285,6 +288,30 @@ def read_image(path):
     r = QImageReader(path)
     r.setAutoTransform(True)
     return r.read()
+
+
+def make_avatar(img, side=AVATAR_SIDE):
+    """그림 → 가운데를 정사각형으로 잘라 동그란 프사(PNG 바이트). 실패하면 None"""
+    if img is None or img.isNull():
+        return None
+    n = min(img.width(), img.height())
+    sq = img.copy((img.width() - n) // 2, (img.height() - n) // 2, n, n).scaled(
+        side, side, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    out = QImage(side, side, QImage.Format.Format_ARGB32_Premultiplied)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    path = QPainterPath()
+    path.addEllipse(QRectF(0, 0, side, side))
+    p.setClipPath(path)
+    p.drawImage(0, 0, sq)
+    p.end()
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    out.save(buf, "PNG")
+    buf.close()
+    return bytes(ba.data()) or None
 
 
 def encode_chat_image(img, side):
@@ -1345,6 +1372,7 @@ class FirebaseNet:
         self.offset_ms = 0.0
         self.img_cache = {}          # uid -> (ver, b64)
         self.sticker_cache = {}      # uid -> (ver, [파일 경로])
+        self.avatar_cache = {}       # uid -> (ver, 프사 파일 경로)
         self.sound_cache = {}        # uid -> (ver, {kind: path})
         self.friend_uids = []
         self.visible = True          # 친구에게 접속 중으로 보이기
@@ -1575,6 +1603,45 @@ class FirebaseNet:
         self._db("PUT", f"users/{self.uid}/profile/sticker_ver", ver)
         if self.visible:
             self._announce("hello")
+
+    def set_avatar(self, b64):
+        """프사 올리기 (빈 값이면 지움)"""
+        if self.ready:
+            self.submit(self._upload_avatar, b64 or "", key="avatar")
+
+    def _upload_avatar(self, b64):
+        ver = hashlib.sha1(b64.encode("ascii")).hexdigest()[:12] if b64 else ""
+        if b64:
+            self._db("PUT", f"users/{self.uid}/avatar", b64)
+        else:
+            self._db("DELETE", f"users/{self.uid}/avatar")
+        self._db("PUT", f"users/{self.uid}/profile/avatar_ver", ver)
+        if self.visible:
+            self._announce("hello")
+
+    def _friend_avatar(self, fuid, ver):
+        """친구 프사를 받아서 파일로 (바뀌었을 때만). 없으면 빈 값"""
+        if not ver:
+            return ""
+        cached = self.avatar_cache.get(fuid)
+        if cached and cached[0] == ver and os.path.isfile(cached[1]):
+            return cached[1]
+        b64 = self._db("GET", f"users/{fuid}/avatar")
+        if not isinstance(b64, str) or not b64 or len(b64) > IMG_B64_MAX:
+            return ""
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except Exception:
+            return ""
+        if data[:4] != b"\x89PNG" and data[:2] != b"\xff\xd8":
+            return ""
+        os.makedirs(AVATAR_DIR, exist_ok=True)
+        path = os.path.join(AVATAR_DIR, re.sub(r"[^A-Za-z0-9_-]", "_", fuid)[:64] + "_" + ver + ".png")
+        if not os.path.isfile(path):
+            with open(path, "wb") as f:
+                f.write(data)
+        self.avatar_cache[fuid] = (ver, path)
+        return path
 
     def _friend_stickers(self, fuid, ver):
         """친구가 만든 이모티콘을 받아서 파일로 저장 (바뀌었을 때만)"""
@@ -1901,6 +1968,11 @@ class FirebaseNet:
             gt, ht = prof.get("greet"), prof.get("hifive")
             wx = prof.get("wx")
             try:
+                fav = self._friend_avatar(fuid, str(prof.get("avatar_ver") or ""))
+            except Exception as e:
+                log(f"친구 프사 받기 실패: {describe_error(e)}")
+                fav = (self.avatar_cache.get(fuid) or ("", ""))[1]
+            try:
                 fst = self._friend_stickers(fuid, str(prof.get("sticker_ver") or ""))
             except Exception as e:
                 log(f"친구 이모티콘 받기 실패: {describe_error(e)}")
@@ -1914,6 +1986,7 @@ class FirebaseNet:
                 "greet": str(gt)[:20] if isinstance(gt, str) else "",
                 "hifive": str(ht)[:20] if isinstance(ht, str) else "",
                 "stickers": fst,
+                "avatar": fav,
                 "fur": str(fur)[:9] if isinstance(fur, str) else None,
                 "emoji": str(em)[:60] if isinstance(em, str) else None,   # None = 예전 버전 친구
                 "sounds": fsounds,
@@ -2821,6 +2894,14 @@ class SettingsWindow(QWidget):
         self.name_edit = QLineEdit()
         self.name_edit.setMaxLength(20)
         f.addRow("내 이름", self.name_edit)
+        self.avatar_lb = QLabel()
+        self.avatar_lb.setFixedSize(48, 48)
+        av_ch, av_rm = QPushButton("바꾸기…"), QPushButton("지우기")
+        av_rm.setObjectName("light")
+        av_ch.clicked.connect(self._pick_avatar)
+        av_rm.clicked.connect(lambda: (self.o.clear_my_avatar(), self._refresh_avatar()))
+        f.addRow("내 프사", _row(self.avatar_lb, av_ch, av_rm, "stretch"))
+        f.addRow("", _hint("친구의 대화창에서 내 메시지 옆에 동그랗게 보여요."))
         self._section(f, "보이기")
         self.online_ck = QCheckBox("친구에게 접속 중으로 보이기")
         f.addRow("", self.online_ck)
@@ -2918,6 +2999,7 @@ class SettingsWindow(QWidget):
     def reload(self):
         c = self.o.cfg
         self._refresh_preview()
+        self._refresh_avatar()
         self._fill_presets()
         self._set_cb(self.size_cb, c["size"])
         self._set_cb(self.kb_cb, float(c.get("type_bounce", 0.14)))
@@ -2992,6 +3074,23 @@ class SettingsWindow(QWidget):
         i = cb.findData(value)
         if i >= 0:
             cb.setCurrentIndex(i)
+
+    def _pick_avatar(self):
+        path, _ = QFileDialog.getOpenFileName(self, "프사로 쓸 그림", os.path.expanduser("~"),
+                                              "이미지 (*.png *.jpg *.jpeg *.gif *.bmp *.webp)")
+        if path and self.o.set_my_avatar(path):
+            self._refresh_avatar()
+
+    def _refresh_avatar(self):
+        if not hasattr(self, "avatar_lb"):
+            return
+        pm = QPixmap(MY_AVATAR) if os.path.isfile(MY_AVATAR) else QPixmap()
+        if pm.isNull():
+            self.avatar_lb.setText("없음")
+            self.avatar_lb.setPixmap(QPixmap())
+        else:
+            self.avatar_lb.setPixmap(pm.scaled(48, 48, Qt.AspectRatioMode.KeepAspectRatio,
+                                               Qt.TransformationMode.SmoothTransformation))
 
     def _refresh_preview(self):
         pm = self.o.me.base
@@ -3767,6 +3866,10 @@ class ChatWindow(QWidget):
         s = self.owner.friends.get(self.uid)
         state = "접속 중" if (s and s.online) else "오프라인"
         self.setWindowTitle(f"{name} ({state}) - 곰람이 대화")
+        apath = getattr(s, "avatar", "") if s else ""
+        avatar = QUrl.fromLocalFile(apath).toString() if apath and os.path.isfile(apath) else ""
+        if avatar:
+            self.setWindowIcon(QIcon(apath))
         rows, last_day = [], None
         hist = load_history(self.uid)
         for m in (hist if self._limit is None else hist[-self._limit:]):
@@ -3789,8 +3892,11 @@ class ChatWindow(QWidget):
                     f'<span style="color:#a39888; font-size:8pt;">{hm}</span>&nbsp;'
                     f'{pic}{bubble}</td></tr></table>')
             else:
+                av = ""
+                if avatar:                     # 친구 프사 (카톡처럼 왼쪽에)
+                    av = f'<td width="40" valign="top"><img src="{html_escape(avatar)}" width="34" height="34"></td>'
                 rows.append(
-                    '<table width="100%" cellspacing="0"><tr><td align="left">'
+                    f'<table width="100%" cellspacing="0"><tr>{av}<td align="left">'
                     f'<span style="color:#7d6a5a; font-size:8pt;"><b>{html_escape(name)}</b></span><br>'
                     f'{pic}{bubble}'
                     f'<span style="color:#a39888; font-size:8pt;">{hm}</span></td></tr></table>')
@@ -4478,6 +4584,35 @@ class Gomrami(QWidget):
         self.net.send_event(s.uid, "cheer", text)
         self.burst(s, ("📣", "✨"), 4)
         self.add_friendship(s.uid, 3)
+
+    # ---- 프사
+    def my_avatar_b64(self):
+        try:
+            with open(MY_AVATAR, "rb") as f:
+                return base64.b64encode(f.read()).decode("ascii")
+        except OSError:
+            return ""
+
+    def set_my_avatar(self, path):
+        data = make_avatar(read_image(path))
+        if not data:
+            QMessageBox.warning(None, APP_NAME, "이 파일은 그림으로 열 수 없어요.")
+            return False
+        os.makedirs(AVATAR_DIR, exist_ok=True)
+        with open(MY_AVATAR, "wb") as f:
+            f.write(data)
+        if self.net:
+            self.net.set_avatar(base64.b64encode(data).decode("ascii"))
+        self.me.set_bubble("프사를 바꿨어요!", 2000)
+        return True
+
+    def clear_my_avatar(self):
+        try:
+            os.remove(MY_AVATAR)
+        except OSError:
+            pass
+        if self.net:
+            self.net.set_avatar("")
 
     # ---- 우정 레벨
     @staticmethod
@@ -5688,6 +5823,7 @@ class Gomrami(QWidget):
             self.net.set_texts(self.cfg.get("greet_text") or "왔다!", self.cfg.get("hifive_text") or "하이파이브!")
             self.net.set_fur(self.my_fur())
             self.net.set_stickers(self.my_stickers_payload())
+            self.net.set_avatar(self.my_avatar_b64())
         elif name == "friends":
             self._apply_friends(args[0])
         elif name == "weather":
@@ -5730,6 +5866,12 @@ class Gomrami(QWidget):
             s.sounds = info.get("sounds") or {}
             s.click_emoji = info.get("emoji")
             s.fur = info.get("fur")
+            av = info.get("avatar") or ""
+            if av != getattr(s, "avatar", ""):
+                s.avatar = av
+                w = self.chats.get(uid)
+                if w is not None:
+                    w.refresh()
             st = list(info.get("stickers") or [])
             if st != getattr(s, "stickers", []):
                 s.stickers = st

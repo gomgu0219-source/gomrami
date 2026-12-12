@@ -35,10 +35,11 @@ from html import escape as html_escape
 from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QEvent, QIODevice, QLockFile, QMimeData, QObject,
                             QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader, QMovie,
-                           QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion)
+                           QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion, QTextCharFormat, QTextCursor,
+                           QTextDocument)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
-                               QSlider, QSpinBox, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout,
+                               QSlider, QSpinBox, QStackedWidget, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout,
                                QMenu, QMessageBox, QToolTip, QWidget)
 
 try:
@@ -52,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.28"
+APP_VERSION = "1.0.29"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -89,7 +90,7 @@ WRAP_FLAGS = Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value
 STATUS_MAX = 30            # 상태 메시지 최대 글자 수
 HIFIVE_WINDOW = 5.0        # 서로 이 초 안에 누르면 하이파이브
 GREET_FRESH_MS = 120_000   # 이보다 오래된 '켜짐' 알림에는 인사 안 함 (꺼져 있는 동안 쌓인 것)
-WAKE_MINUTES = 10          # 밤에 눌러서 깨우면 이만큼 깨어 있음
+PET_REVERSALS, PET_WINDOW = 4, 1.5   # 1.5초 안에 마우스를 좌우로 4번 문지르면 쓰다듬기
 TAP_COUNT, TAP_WINDOW = 6, 2.0   # 2초 안에 6번 우다다 누르면 어지러워함
 WEATHER_REFRESH_MS = 30 * 60 * 1000
 WEATHER_HOVER_DEFAULT = "{이모지} {기온}° {날씨} · {시각}"            # 캐릭터에 마우스를 올리면 뜨는 문구 (친구에게도)
@@ -137,6 +138,11 @@ DEFAULT_CONFIG = {
     "night_start": 0,                 # 밤 모드 시작 시각 (0~23시)
     "night_end": 6,                   # 밤 모드 끝 시각 (0~23시, 시작보다 작으면 다음 날)
     "dizzy_text": "어지러워…",          # 우다다 연타했을 때 말풍선
+    "wake_minutes": 10,               # 졸 때 눌러서 깨우면 깨어 있는 시간(분)
+    "birthday": "",                   # 내 생일 "MM-DD" (친구에게도 보임)
+    "focus_minutes": 25,              # 집중 타이머 길이(분)
+    "cheer_text": "화이팅!",           # 친구에게 보내는 응원 문구
+    "friendship": {},                 # 친구 uid -> {"p": 우정 점수, "lv": 레벨}
     "weather": False,                 # 날씨·시각 칸 (캐릭터에 마우스를 올리면 보임, 친구에게도)
     "weather_hover": WEATHER_HOVER_DEFAULT,
     "weather_place": "",              # 날씨 지역 (예: 서울특별시, 수원시)
@@ -1629,6 +1635,33 @@ class FirebaseNet:
             except Exception as e:
                 log(f"키보드 공유 실패: {describe_error(e)}")
 
+    def send_event(self, fuid, ev, text=None):
+        """쓰다듬기·응원 같은 알림 (예전 버전·서버 규칙에 맞추려고 '켜짐' 알림에 실어 보냄)"""
+        if self.ready and self.visible:
+            self.submit(self._send_event, fuid, ev, (text or "")[:60] or None)
+
+    def _send_event(self, fuid, ev, text):
+        data = {"from": self.uid, "type": "hello", "ev": ev, "ts": {".sv": "timestamp"}}
+        if text:
+            data["text"] = text
+        self._db("POST", f"inbox/{fuid}", data)
+
+    def set_bday(self, mmdd):
+        if self.ready:
+            self.submit(self._upload_prof_key, "bday", mmdd or None)
+
+    def set_focus(self, end_ms):
+        if self.ready:
+            self.submit(self._upload_prof_key, "focus", int(end_ms) if end_ms else None)
+
+    def _upload_prof_key(self, key, val):
+        if val is None:
+            self._db("DELETE", f"users/{self.uid}/profile/{key}")
+        else:
+            self._db("PUT", f"users/{self.uid}/profile/{key}", val)
+        if self.visible:
+            self._announce("hello")
+
     def set_sleep(self, on):
         """조는 중인지 친구들도 보게 올리기"""
         if self.ready:
@@ -1876,6 +1909,8 @@ class FirebaseNet:
                 "status": str(st)[:STATUS_MAX] if isinstance(st, str) else "",
                 "wx": clean_wx(wx),
                 "sleep": prof.get("sleep") is True,
+                "bday": prof.get("bday") if isinstance(prof.get("bday"), str) and re.fullmatch(r"\d\d-\d\d", prof.get("bday")) else "",
+                "focus": int(prof.get("focus")) if isinstance(prof.get("focus"), (int, float)) and not isinstance(prof.get("focus"), bool) else 0,
                 "greet": str(gt)[:20] if isinstance(gt, str) else "",
                 "hifive": str(ht)[:20] if isinstance(ht, str) else "",
                 "stickers": fst,
@@ -2179,6 +2214,9 @@ class Sprite(QObject):
         self.image_ver = None
         self.status = ""             # 상태 메시지
         self.wx = None               # 친구가 올린 날씨·문구 (마우스를 올리면 보임)
+        self.bday = ""               # 친구 생일 "MM-DD"
+        self.focus_end = 0           # 집중 끝나는 서버 시각(ms), 0이면 집중 안 함
+        self.lean = 0                # 같이 잘 때 기대는 방향 (-1 왼쪽, 1 오른쪽)
         self.motion = None           # (종류, 시작 시각, 길이, 방향) — 인사·하이파이브
         self.sleeping = False        # 밤 모드로 조는 중
         self.size = size
@@ -2331,6 +2369,9 @@ class Sprite(QObject):
             elif kind == "wave":          # 손 흔들듯 좌우로 갸웃갸웃 + 살짝 폴짝
                 rot = 14 * math.sin(k * math.pi * 6) * (1 - k)
                 up = self.size * 0.08 * abs(math.sin(k * math.pi * 3))
+            elif kind == "happy":         # 쓰다듬기: 좋아서 살랑살랑
+                rot = 8 * math.sin(k * math.pi * 4) * (1 - k)
+                up = self.size * 0.05 * abs(math.sin(k * math.pi * 4))
             elif kind == "dizzy":         # 우다다 연타: 비틀비틀
                 rot = 24 * math.sin(k * math.pi * 10) * (1 - k)
                 dx = self.size * 0.07 * math.sin(k * math.pi * 14) * (1 - k)
@@ -2342,6 +2383,9 @@ class Sprite(QObject):
         if self.sleeping and self.motion is None and (self.online or not self.uid):      # 꾸벅꾸벅
             ph = now * 2 * math.pi / 2.8
             rot = 6 * math.sin(ph)
+            if self.lean:                                # 옆 친구도 자면 서로 기대어 잠
+                rot = self.lean * 12 + 3 * math.sin(ph)
+                dx = self.lean * self.size * 0.1
             up = -self.size * 0.02 * (0.5 + 0.5 * math.sin(ph * 2))
         return rot, dx, up
 
@@ -2483,7 +2527,13 @@ STYLE = """
     QPushButton#danger { background: #c0574b; }
     QPushButton#light { background: #e3dbcf; color: #4a3f36; }
     QLabel#hint { color: #9a8f82; font-size: 9pt; }
-    QLabel#title { font-weight: bold; color: #5a4a3d; padding-top: 6px; }
+    QLabel#title { font-weight: bold; color: #5a4a3d; padding-top: 10px; padding-bottom: 2px; font-size: 11pt;
+                   border-bottom: 1px solid #ddd6cc; }
+    QListWidget#nav { background: #ebe5dc; border: none; border-radius: 10px; padding: 6px; font-size: 10.5pt;
+                      font-family: 'Segoe UI Emoji', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; }
+    QListWidget#nav::item { padding: 9px 8px; border-radius: 8px; color: #4a3f36; }
+    QListWidget#nav::item:hover { background: #ded5c8; }
+    QListWidget#nav::item:selected { background: #7d6a5a; color: white; }
 """
 
 
@@ -2529,17 +2579,25 @@ class SettingsWindow(QWidget):
         super().__init__(None, Qt.WindowType.Window)
         self.o = owner
         self.setWindowTitle(f"{APP_NAME} 설정")
-        self.resize(440, 560)
+        self.resize(600, 580)
         scr = QGuiApplication.primaryScreen()
         if scr is not None:                # 화면이 작으면 창도 화면 안에 들어오게
-            self.resize(440, max(320, min(560, scr.availableGeometry().height() - 80)))
+            self.resize(600, max(320, min(580, scr.availableGeometry().height() - 80)))
         self.setStyleSheet(STYLE + checkbox_style())
         self.fedits = {}            # 친구 uid -> 바꾼 설정 (닫을 때 저장)
         self.cur_uid = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
-        self.tabs = QTabWidget()
-        lay.addWidget(self.tabs, 1)
+        body = QHBoxLayout()               # 왼쪽 메뉴를 누르면 오른쪽에 그 설정만 보임
+        body.setSpacing(10)
+        self.nav = QListWidget()
+        self.nav.setObjectName("nav")
+        self.nav.setFixedWidth(150)
+        self.stack = QStackedWidget()
+        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        body.addWidget(self.nav)
+        body.addWidget(self.stack, 1)
+        lay.addLayout(body, 1)
         self._build_character()
         self._build_alarm()
         self._build_sound()
@@ -2563,11 +2621,23 @@ class SettingsWindow(QWidget):
         sc.setFrameShape(QFrame.Shape.NoFrame)
         sc.setWidget(page)
         sc.setProperty("key", key)
-        self.tabs.addTab(sc, name)
+        self.stack.addWidget(sc)
+        it = QListWidgetItem(name)
+        it.setData(Qt.ItemDataRole.UserRole, key)
+        self.nav.addItem(it)
+        if self.nav.count() == 1:
+            self.nav.setCurrentRow(0)
         return form
 
+    @staticmethod
+    def _section(f, text):
+        t = QLabel(text)
+        t.setObjectName("title")
+        f.addRow(t)
+
     def _build_character(self):
-        f = self._tab("캐릭터", "character")
+        f = self._tab("🐻  캐릭터", "character")
+        self._section(f, "모습")
         self.preview = QLabel()
         self.preview.setFixedSize(96, 96)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2577,6 +2647,11 @@ class SettingsWindow(QWidget):
         b2.clicked.connect(lambda: (self.o._reset_image(), self._refresh_preview()))
         f.addRow(self.preview, _row(b1, b2, "stretch"))
         f.addRow("", _hint("PNG(배경 투명 추천)나 GIF. 그림 맨 아래가 작업 표시줄 선에 닿아요."))
+        self.size_cb = QComboBox()
+        for label, v in SIZES:
+            self.size_cb.addItem(f"{label} ({v}px)", v)
+        f.addRow("크기", self.size_cb)
+        self._section(f, "저장한 캐릭터")
         self.preset_cb = QComboBox()
         self.preset_cb.setMinimumWidth(120)
         pl, pd = QPushButton("불러오기"), QPushButton("삭제")
@@ -2589,16 +2664,26 @@ class SettingsWindow(QWidget):
         ps.clicked.connect(self._save_preset)
         f.addRow("", _row(ps, "stretch"))
         f.addRow("", _hint("그림·소리·알림 횟수·음량·말투·이모지 같은 지금 설정을 통째로 저장해 두고 다시 불러올 수 있어요."))
-        self.size_cb = QComboBox()
-        for label, v in SIZES:
-            self.size_cb.addItem(f"{label} ({v}px)", v)
-        f.addRow("크기", self.size_cb)
+        self._section(f, "화면 위치")
+        self.screen_cb = QComboBox()
+        f.addRow("표시할 모니터", self.screen_cb)
+        rp = QPushButton("위치 초기화")
+        rp.setObjectName("light")
+        rp.clicked.connect(self.o._reset_position)
+        f.addRow("위치", _row(rp, "stretch"))
+        f.addRow("", _hint("좌우 위치는 캐릭터를 잡고 끌어서 옮겨요."))
+
+        f = self._tab("✨  움직임", "motion")
+        self._section(f, "평소 움직임")
+        self.breathe_ck = QCheckBox("가만히 있을 때 말랑말랑 숨쉬기")
+        f.addRow("", self.breathe_ck)
         self.kb_cb = QComboBox()
         for label, v in TYPE_BOUNCES:
             self.kb_cb.addItem(label, v)
         if sys.platform != "win32":
             self.kb_cb.setEnabled(False)
         f.addRow("키보드 칠 때 도잉도잉", self.kb_cb)
+        self._section(f, "누를 때")
         self.emoji_edit = QLineEdit()
         self.emoji_edit.setMaxLength(60)
         self.emoji_edit.setPlaceholderText("예: ❤️ 💕 ✨")
@@ -2613,8 +2698,6 @@ class SettingsWindow(QWidget):
         f.addRow("누르면 나오는 이모지", _row(self.emoji_edit, pick))
         f.addRow("미리보기", self.emoji_prev)
         f.addRow("", _hint("띄어쓰기로 여러 개 넣으면 섞여서 나와요. 비우면 안 나와요."))
-        self.breathe_ck = QCheckBox("가만히 있을 때 말랑말랑 숨쉬기")
-        f.addRow("", self.breathe_ck)
         self.fur_ck = QCheckBox("누르면 털 날리기")
         self.fur_btn = QPushButton()
         self.fur_btn.setObjectName("light")
@@ -2622,6 +2705,15 @@ class SettingsWindow(QWidget):
         self.fur_btn.clicked.connect(self._pick_fur_color)
         self._fur_color = DEFAULT_CONFIG["fur_color"]
         f.addRow("", _row(self.fur_ck, self.fur_btn, "stretch"))
+        self.dizzy_edit = QLineEdit()
+        self.dizzy_edit.setMaxLength(30)
+        pv_dizzy = QPushButton("미리보기")
+        pv_dizzy.setObjectName("light")
+        pv_dizzy.clicked.connect(lambda: self.o.play_dizzy(self.dizzy_edit.text().strip()))
+        f.addRow("연타 반응 문구", _row(self.dizzy_edit, self._emoji_btn(self.dizzy_edit), pv_dizzy))
+        f.addRow("", _hint("2초 안에 6번 우다다 누르면 비틀비틀하며 하는 말이에요."))
+        f = self._tab("🌙  하루", "daily")
+        self._section(f, "밤 모드")
         self.night_ck = QCheckBox("밤 모드 (밤에 꾸벅꾸벅 졸기)")
         f.addRow("", self.night_ck)
         self.night_from, self.night_to = QSpinBox(), QSpinBox()
@@ -2634,16 +2726,33 @@ class SettingsWindow(QWidget):
         pv_sleep.setObjectName("light")
         pv_sleep.clicked.connect(self.o.preview_sleep)
         f.addRow("조는 시간", _row(self.night_from, QLabel("부터"), self.night_to, QLabel("까지"), "stretch", pv_sleep))
-        f.addRow("", _hint("24시간제예요. 예) 23시부터 7시까지처럼 자정을 넘겨도 돼요. 졸 때 누르면 깨서 10분 동안 깨어 있어요.\n"
-                           "조는 모습은 친구 화면에도 보여요."))
-        self.dizzy_edit = QLineEdit()
-        self.dizzy_edit.setMaxLength(30)
-        pv_dizzy = QPushButton("미리보기")
-        pv_dizzy.setObjectName("light")
-        pv_dizzy.clicked.connect(lambda: self.o.play_dizzy(self.dizzy_edit.text().strip()))
-        f.addRow("연타 반응 문구", _row(self.dizzy_edit, self._emoji_btn(self.dizzy_edit), pv_dizzy))
-        f.addRow("", _hint("2초 안에 6번 우다다 누르면 비틀비틀 어지러워하며 하는 말이에요. / 를 넣으면 줄바꿈돼요."))
-        self.weather_ck = QCheckBox("날씨·시각 칸 (캐릭터에 마우스를 올리면 보여요)")
+        self.wake_sp = QSpinBox()
+        self.wake_sp.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.wake_sp.setRange(1, 180)
+        self.wake_sp.setSuffix(" 분")
+        self.wake_sp.setFixedWidth(70)
+        f.addRow("깨우면", _row(self.wake_sp, QLabel("동안 깨어 있기"), "stretch"))
+        f.addRow("", _hint("24시간제, 자정을 넘겨도 돼요 (예: 23시~7시). 친구 화면에도 보이고, 옆자리 친구도 자면 서로 기대어 자요."))
+        self._section(f, "집중 타이머")
+        self.focus_sp = QSpinBox()
+        self.focus_sp.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.focus_sp.setRange(1, 180)
+        self.focus_sp.setSuffix(" 분")
+        self.focus_sp.setFixedWidth(70)
+        f.addRow("길이", _row(self.focus_sp, "stretch"))
+        f.addRow("", _hint("내 캐릭터 우클릭 → 집중 시작. 남은 시간이 머리 위에 떠요 (친구도 보여요)."))
+        self._section(f, "생일")
+        self.bday_m, self.bday_d = QSpinBox(), QSpinBox()
+        for sp, hi, suf in ((self.bday_m, 12, " 월"), (self.bday_d, 31, " 일")):
+            sp.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+            sp.setRange(0, hi)
+            sp.setSpecialValueText("—")
+            sp.setSuffix(suf)
+            sp.setFixedWidth(64)
+        f.addRow("내 생일", _row(self.bday_m, self.bday_d, "stretch"))
+        f.addRow("", _hint("생일엔 🎂가 붙고 축하해 줘요 (친구도 보여요). 안 넣으려면 — 로 두세요."))
+        self._section(f, "날씨·시각")
+        self.weather_ck = QCheckBox("캐릭터에 마우스를 올리면 날씨·시각 보여주기")
         f.addRow("", self.weather_ck)
         self.weather_edit = QLineEdit()
         self.weather_edit.setMaxLength(40)
@@ -2654,20 +2763,12 @@ class SettingsWindow(QWidget):
         self.whover_edit = QLineEdit()
         self.whover_edit.setMaxLength(60)
         f.addRow("마우스 올리면", _row(self.whover_edit, self._emoji_btn(self.whover_edit)))
-        f.addRow("", _hint("{이모지} → ☀️🌧️ 등,  {날씨} → 맑음/비 등,  {기온} → 숫자,  {지역} → 넣은 지역,\n"
-                           "{시각} → 오후 3:04,  {인사} → 좋은 아침·오후·저녁이에요, 늦은 밤이에요,  / → 줄바꿈\n"
-                           "비우면 기본 문구로 돌아가요. 켜 두면 친구 화면에서도 내 캐릭터에 마우스를 올리면 보여요 (지역 이름도 보여요)."))
-        f.addRow("", _hint("날씨 정보: Open-Meteo.com (무료, CC BY 4.0)"))
-        self.screen_cb = QComboBox()
-        f.addRow("표시할 모니터", self.screen_cb)
-        rp = QPushButton("위치 초기화")
-        rp.setObjectName("light")
-        rp.clicked.connect(self.o._reset_position)
-        f.addRow("위치", _row(rp, "stretch"))
-        f.addRow("", _hint("좌우 위치는 캐릭터를 잡고 끌어서 옮겨요."))
+        f.addRow("", _hint("넣을 수 있는 것: {이모지} {날씨} {기온} {지역} {시각} {인사},  / 는 줄바꿈\n"
+                           "친구도 내 캐릭터에 마우스를 올려 볼 수 있어요 (지역 이름 포함).\n"
+                           "날씨 정보: Open-Meteo.com (무료, CC BY 4.0)"))
 
     def _build_alarm(self):
-        f = self._tab("정각 알림", "alarm")
+        f = self._tab("⏰  정각 알림", "alarm")
         self.chime_text = QLineEdit()
         self.chime_text.setMaxLength(60)
         f.addRow("알림 말투", _row(self.chime_text, self._emoji_btn(self.chime_text)))
@@ -2679,7 +2780,7 @@ class SettingsWindow(QWidget):
         f.addRow("", _hint("알람이 울리는 중에 캐릭터나 말풍선을 누르면 꺼져요."))
 
     def _build_sound(self):
-        f = self._tab("소리", "sound")
+        f = self._tab("🔊  소리", "sound")
         self.vol_cb = QComboBox()
         for label, v in VOLUMES:
             self.vol_cb.addItem(label, v)
@@ -2700,11 +2801,12 @@ class SettingsWindow(QWidget):
         f.addRow("", _row(rs, "stretch"))
 
     def _build_friends(self):
-        f = self._tab("친구", "friends")
+        f = self._tab("👥  친구", "friends")
         self.friend_form = f
         if not self.o.net:
             f.addRow(_hint("친구 기능이 꺼져 있어요. firebase_config.json을 넣고 exe를 다시 만들어야 해요."))
             return
+        self._section(f, "친구 맺기")
         self.code_lb = QLabel()
         cp = QPushButton("복사")
         cp.setObjectName("light")
@@ -2719,28 +2821,7 @@ class SettingsWindow(QWidget):
         self.name_edit = QLineEdit()
         self.name_edit.setMaxLength(20)
         f.addRow("내 이름", self.name_edit)
-        self.poke_edit = QLineEdit()
-        self.poke_edit.setMaxLength(20)
-        f.addRow("콕 문구", _row(self.poke_edit, self._emoji_btn(self.poke_edit)))
-        self.status_edit = QLineEdit()
-        self.status_edit.setMaxLength(STATUS_MAX)
-        self.status_edit.setPlaceholderText("예: 공부 중, 잠깐 자리 비움")
-        f.addRow("상태 메시지", _row(self.status_edit, self._emoji_btn(self.status_edit)))
-        f.addRow("", _hint("캐릭터 머리 위에 떠요. 친구 화면에도 보여요. / 를 넣으면 줄바꿈돼요."))
-        self.greet_edit = QLineEdit()
-        self.greet_edit.setMaxLength(20)
-        pv_greet = QPushButton("미리보기")
-        pv_greet.setObjectName("light")
-        pv_greet.clicked.connect(lambda: self.o.preview_greet(self.greet_edit.text().strip()))
-        f.addRow("켤 때 인사", _row(self.greet_edit, self._emoji_btn(self.greet_edit), pv_greet))
-        f.addRow("", _hint("내가 곰람이를 켜면 친구 화면에서 내 곰람이가 손 흔들며 하는 말이에요. / 를 넣으면 줄바꿈돼요."))
-        self.hifive_edit = QLineEdit()
-        self.hifive_edit.setMaxLength(20)
-        pv_hf = QPushButton("미리보기")
-        pv_hf.setObjectName("light")
-        pv_hf.clicked.connect(lambda: self.o._play_high_five(None, self.hifive_edit.text().strip()))
-        f.addRow("하이파이브 문구", _row(self.hifive_edit, self._emoji_btn(self.hifive_edit), pv_hf))
-        f.addRow("", _hint("친구와 5초 안에 서로 누르면 하이파이브! 내 곰람이 말풍선이에요 (친구 화면에도)."))
+        self._section(f, "보이기")
         self.online_ck = QCheckBox("친구에게 접속 중으로 보이기")
         f.addRow("", self.online_ck)
         self.share_typing_ck = QCheckBox("키보드 칠 때 뵤잉을 친구 화면에도 보여주기")
@@ -2757,12 +2838,38 @@ class SettingsWindow(QWidget):
         self.gap_sp.valueChanged.connect(self._gap_changed)
         f.addRow("친구와 간격", _row(self.gap_sl, self.gap_sp))
         f.addRow("", _hint("움직이면 바로 화면에 보여요."))
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        f.addRow(line)
-        t = QLabel("친구별 설정")
-        t.setObjectName("title")
-        f.addRow(t)
+        f = self._tab("💬  말풍선 문구", "texts")
+        f.addRow(_hint("문구에 / 를 넣으면 줄바꿈, 😀 버튼으로 이모지를 넣어요. 모두 친구 화면에도 보여요."))
+        self._section(f, "내 캐릭터 위")
+        self.status_edit = QLineEdit()
+        self.status_edit.setMaxLength(STATUS_MAX)
+        self.status_edit.setPlaceholderText("예: 공부 중, 잠깐 자리 비움")
+        f.addRow("상태 메시지", _row(self.status_edit, self._emoji_btn(self.status_edit)))
+        f.addRow("", _hint("캐릭터 머리 위에 늘 떠 있어요."))
+        self._section(f, "친구에게")
+        self.poke_edit = QLineEdit()
+        self.poke_edit.setMaxLength(20)
+        f.addRow("콕 문구", _row(self.poke_edit, self._emoji_btn(self.poke_edit)))
+        self.greet_edit = QLineEdit()
+        self.greet_edit.setMaxLength(20)
+        pv_greet = QPushButton("미리보기")
+        pv_greet.setObjectName("light")
+        pv_greet.clicked.connect(lambda: self.o.preview_greet(self.greet_edit.text().strip()))
+        f.addRow("켤 때 인사", _row(self.greet_edit, self._emoji_btn(self.greet_edit), pv_greet))
+        f.addRow("", _hint("내가 곰람이를 켜면 친구 화면에서 손 흔들며 하는 말이에요."))
+        self.hifive_edit = QLineEdit()
+        self.hifive_edit.setMaxLength(20)
+        pv_hf = QPushButton("미리보기")
+        pv_hf.setObjectName("light")
+        pv_hf.clicked.connect(lambda: self.o._play_high_five(None, self.hifive_edit.text().strip()))
+        f.addRow("하이파이브 문구", _row(self.hifive_edit, self._emoji_btn(self.hifive_edit), pv_hf))
+        f.addRow("", _hint("친구와 5초 안에 서로 누르면 하이파이브!"))
+        self.cheer_edit = QLineEdit()
+        self.cheer_edit.setMaxLength(40)
+        f.addRow("응원 문구", _row(self.cheer_edit, self._emoji_btn(self.cheer_edit)))
+        f.addRow("", _hint("친구 캐릭터 우클릭 → 응원하기 📣\n"
+                           "그 밖에: 친구 캐릭터 위에서 마우스를 좌우로 문지르면 쓰다듬기 💕"))
+        f = self._tab("🧸  친구별 설정", "friend_each")
         self.friend_cb = QComboBox()
         self.friend_cb.currentIndexChanged.connect(self._friend_changed)
         f.addRow("친구", self.friend_cb)
@@ -2793,7 +2900,7 @@ class SettingsWindow(QWidget):
         self.friend_widgets = [self.f_size, self.f_time, self.f_mode, pick, self.f_sound, chat, delete]
 
     def _build_general(self):
-        f = self._tab("일반", "general")
+        f = self._tab("⚙️  일반", "general")
         self.auto_ck = QCheckBox("컴퓨터 시작 시 자동 실행")
         f.addRow(self.auto_ck)
         self.upd_ck = QCheckBox("새 버전 자동으로 확인")
@@ -2820,6 +2927,15 @@ class SettingsWindow(QWidget):
         self._set_fur_color(c.get("fur_color") or DEFAULT_CONFIG["fur_color"])
         self.night_ck.setChecked(bool(c.get("night_mode", True)))
         self.dizzy_edit.setText(c.get("dizzy_text") or "어지러워…")
+        self.wake_sp.setValue(self.o.wake_minutes())
+        bd = c.get("birthday") or ""
+        mm, dd = (int(bd[:2]), int(bd[3:])) if re.fullmatch(r"\d\d-\d\d", bd) else (0, 0)
+        self.bday_m.setValue(mm)
+        self.bday_d.setValue(dd)
+        try:
+            self.focus_sp.setValue(max(1, min(180, int(c.get("focus_minutes", 25)))))
+        except (TypeError, ValueError):
+            self.focus_sp.setValue(25)
         a, b = self.o.night_range()
         self.night_from.setValue(a)
         self.night_to.setValue(b)
@@ -2849,6 +2965,7 @@ class SettingsWindow(QWidget):
             self.hifive_edit.setText(c.get("hifive_text") or "하이파이브!")
             self.online_ck.setChecked(bool(c.get("show_online", True)))
             self.share_typing_ck.setChecked(bool(c.get("share_typing", True)))
+            self.cheer_edit.setText(c.get("cheer_text") or "화이팅!")
             self.gap_sp.setValue(self.o.friend_gap())
             self.fedits = {}
             self.cur_uid = None
@@ -2860,9 +2977,11 @@ class SettingsWindow(QWidget):
             self._friend_changed()
 
     def select(self, key, uid=None):
-        for i in range(self.tabs.count()):
-            if self.tabs.widget(i).property("key") == key:
-                self.tabs.setCurrentIndex(i)
+        if key == "friends" and uid:
+            key = "friend_each"
+        for i in range(self.nav.count()):
+            if self.nav.item(i).data(Qt.ItemDataRole.UserRole) == key:
+                self.nav.setCurrentRow(i)
         if uid and self.o.net:
             i = self.friend_cb.findData(uid)
             if i >= 0:
@@ -3109,6 +3228,15 @@ class SettingsWindow(QWidget):
         c["night_mode"] = self.night_ck.isChecked()
         c["night_start"], c["night_end"] = self.night_from.value(), self.night_to.value()
         c["dizzy_text"] = self.dizzy_edit.text().strip()[:30] or "어지러워…"
+        c["wake_minutes"] = self.wake_sp.value()
+        c["focus_minutes"] = self.focus_sp.value()
+        mm, dd = self.bday_m.value(), self.bday_d.value()
+        bd = f"{mm:02d}-{dd:02d}" if mm and dd else ""
+        if bd != (c.get("birthday") or ""):
+            c["birthday"] = bd
+            if o.net:
+                o.net.set_bday(bd)
+            o.place()
         o._update_sleep()
         c["weather_hover"] = self.whover_edit.text().strip()[:60] or WEATHER_HOVER_DEFAULT
         if not self.weather_ck.isChecked():
@@ -3143,6 +3271,7 @@ class SettingsWindow(QWidget):
                 c["greet_text"], c["hifive_text"] = gt, ht
                 o.net.set_texts(gt, ht)
             c["share_typing"] = self.share_typing_ck.isChecked()
+            c["cheer_text"] = self.cheer_edit.text().strip()[:40] or "화이팅!"
             vis = self.online_ck.isChecked()
             if vis != bool(c.get("show_online", True)):
                 c["show_online"] = vis
@@ -3164,6 +3293,59 @@ class SettingsWindow(QWidget):
         except Exception as ex:
             log(f"설정 저장 실패: {ex}")
         super().closeEvent(e)
+
+
+class ImageViewer(QWidget):
+    """대화창 그림을 누르면 크게 보기 (누르거나 Esc 로 닫힘)"""
+
+    def __init__(self, path, on_copy, on_save):
+        super().__init__(None, Qt.WindowType.Window)
+        self.setWindowTitle("그림 보기")
+        self.setStyleSheet("""
+            QWidget { background: #1f1c1a; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; font-size: 10pt; }
+            QLabel#hint { color: #a39888; }
+            QPushButton { background: #4a4036; color: white; border: none; border-radius: 6px; padding: 5px 12px; }
+            QPushButton:hover { background: #5d5145; }
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        self.lb = QLabel()
+        self.lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.lb, 1)
+        row = QHBoxLayout()
+        hint = QLabel("그림을 누르거나 Esc를 누르면 닫혀요")
+        hint.setObjectName("hint")
+        row.addWidget(hint)
+        row.addStretch(1)
+        for text, fn in (("복사", on_copy), ("저장…", on_save), ("닫기", self.close)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lay.addLayout(row)
+        pm = QPixmap(path)
+        scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        ag = scr.availableGeometry()
+        if not pm.isNull():
+            k = min(ag.width() * 0.85 / pm.width(), (ag.height() * 0.85 - 60) / pm.height(), 3.0)
+            pm = pm.scaled(max(1, int(pm.width() * k)), max(1, int(pm.height() * k)),
+                           Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.lb.setPixmap(pm)
+            w, h = max(360, pm.width() + 20), pm.height() + 70
+        else:
+            self.lb.setText("그림을 열 수 없어요")
+            w, h = 360, 200
+        self.resize(w, h)
+        self.move(ag.center().x() - w // 2, ag.center().y() - h // 2)
+
+    def mousePressEvent(self, e):
+        if self.lb.geometry().contains(e.position().toPoint()):
+            self.close()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(e)
 
 
 class ChatWindow(QWidget):
@@ -3190,6 +3372,30 @@ class ChatWindow(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
+        self._limit = 300               # 평소엔 최근 300개만, 검색할 땐 전부
+        self.search_box = QWidget()     # 🔍 를 누르면 나오는 대화 검색 줄
+        srow = QHBoxLayout(self.search_box)
+        srow.setContentsMargins(0, 0, 0, 0)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("대화 검색 (Enter: 위로 찾기)")
+        self.search_edit.returnPressed.connect(lambda: self._find(back=True))
+        self.search_edit.textChanged.connect(self._search_changed)
+        self.search_lb = QLabel("")
+        self.search_lb.setObjectName("count")
+        up, down, close = QToolButton(), QToolButton(), QToolButton()
+        up.setText("▲")
+        up.setToolTip("위로(예전 대화) 찾기")
+        down.setText("▼")
+        down.setToolTip("아래로(최근 대화) 찾기")
+        close.setText("✕")
+        close.setToolTip("검색 닫기")
+        up.clicked.connect(lambda: self._find(back=True))
+        down.clicked.connect(lambda: self._find(back=False))
+        close.clicked.connect(self._close_search)
+        for w in (self.search_edit, self.search_lb, up, down, close):
+            srow.addWidget(w, 1 if w is self.search_edit else 0)
+        self.search_box.hide()
+        lay.addWidget(self.search_box)
         self.view = QTextBrowser()
         self.view.setOpenLinks(False)
         self.view.anchorClicked.connect(self._anchor_clicked)
@@ -3226,6 +3432,11 @@ class ChatWindow(QWidget):
         pic.setText("🖼️")
         pic.setToolTip("사진·그림 보내기 (한 번에 1장, 투명 배경 그대로)\n복사한 그림은 입력칸에 Ctrl+V 로 붙여넣어도 보내져요")
         pic.clicked.connect(self._send_picture)
+        find = QToolButton()
+        find.setText("🔍")
+        find.setToolTip("대화 검색")
+        find.clicked.connect(self._open_search)
+        row.addWidget(find)
         row.addWidget(pic)
         row.addWidget(self.input, 1)
         row.addWidget(self.count)
@@ -3442,7 +3653,56 @@ class ChatWindow(QWidget):
     def _anchor_clicked(self, url):
         n = self._img_name(url)
         if n:
-            self._image_menu(n)
+            self._show_image(n)              # 누르면 크게 보기 (우클릭은 복사·저장 메뉴)
+
+    def _show_image(self, name):
+        self._viewer = ImageViewer(os.path.join(CHAT_IMG_DIR, name),
+                                   lambda: self._copy_image(name), lambda: self._save_image(name))
+        self._viewer.show()
+        self._viewer.raise_()
+        self._viewer.activateWindow()
+
+    # ---- 대화 검색
+    def _open_search(self):
+        if not self.search_box.isVisible():
+            self.search_box.show()
+            if self._limit is not None:
+                self._limit = None           # 예전 대화까지 전부 불러와서 찾기
+                self.refresh()
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def _close_search(self):
+        self.search_box.hide()
+        self.search_edit.clear()
+        self.view.setExtraSelections([])
+        self._limit = 300
+        self.refresh()
+        self.input.setFocus()
+
+    def _search_changed(self, _text):
+        self.search_lb.setText("")
+        self.view.setExtraSelections([])
+        self.view.moveCursor(QTextCursor.MoveOperation.End)   # 새로 찾으면 최근 대화부터 위로
+
+    def _find(self, back=True):
+        text = self.search_edit.text().strip()
+        if not text:
+            return
+        self._stick = False
+        found = self.view.find(text, QTextDocument.FindFlag.FindBackward) if back else self.view.find(text)
+        if not found:
+            self.search_lb.setText("더 없어요" if self.view.extraSelections() else "없어요")
+            return
+        cur = self.view.textCursor()
+        sel = QTextEdit.ExtraSelection()
+        fmt = QTextCharFormat()
+        fmt.setBackground(QColor("#ffd54a"))
+        sel.format = fmt
+        sel.cursor = cur
+        self.view.setExtraSelections([sel])
+        self.view.ensureCursorVisible()
+        self.search_lb.setText("")
 
     def _view_menu(self, _pos):
         vp = self.view.viewport().mapFromGlobal(QCursor.pos())
@@ -3455,6 +3715,7 @@ class ChatWindow(QWidget):
 
     def _image_menu(self, name):
         m = QMenu(self)
+        m.addAction("크게 보기").triggered.connect(lambda *_: self._show_image(name))
         m.addAction("그림 복사").triggered.connect(lambda *_: self._copy_image(name))
         m.addAction("그림 저장…").triggered.connect(lambda *_: self._save_image(name))
         m.exec(QCursor.pos())
@@ -3507,7 +3768,8 @@ class ChatWindow(QWidget):
         state = "접속 중" if (s and s.online) else "오프라인"
         self.setWindowTitle(f"{name} ({state}) - 곰람이 대화")
         rows, last_day = [], None
-        for m in load_history(self.uid)[-300:]:
+        hist = load_history(self.uid)
+        for m in (hist if self._limit is None else hist[-self._limit:]):
             t = datetime.datetime.fromtimestamp(m.get("t", 0))
             day = t.strftime("%Y년 %m월 %d일")
             if day != last_day:
@@ -3534,11 +3796,19 @@ class ChatWindow(QWidget):
                     f'<span style="color:#a39888; font-size:8pt;">{hm}</span></td></tr></table>')
         if not rows:
             rows.append('<p align="center" style="color:#a39888;">아직 대화가 없어요. 첫 메시지를 보내 보세요!</p>')
+        sb = self.view.verticalScrollBar()
+        if self.search_box.isVisible() and self.search_edit.text().strip():   # 검색 중이면 보던 자리 유지
+            keep = sb.value()
+            self._refreshing = True
+            self.view.setHtml("".join(rows))
+            sb.setValue(keep)
+            self._refreshing = False
+            self.view.setExtraSelections([])
+            return
         self._stick = True
         self._settle_until = time.monotonic() + 1.0
         self._refreshing = True
         self.view.setHtml("".join(rows))
-        sb = self.view.verticalScrollBar()
         sb.setValue(sb.maximum())
         self._refreshing = False
         for ms in (0, 50, 200, 500, 900):        # 글자·그림 배치가 끝난 뒤에도 맨 아래로
@@ -3622,6 +3892,13 @@ class Gomrami(QWidget):
         self._kb_timer.setInterval(2000)
         self._kb_timer.timeout.connect(self._flush_keys)
         self._dizzy_last = 0.0
+        self._pet = None                  # 쓰다듬기 (마우스 좌우 문지르기) 추적
+        self._pet_sent = {}
+        self._pet_bubble_at = 0.0
+        self._cheer_sent = {}
+        self._focus_end = 0               # 내 집중 끝나는 서버 시각(ms)
+        self._together_tick = 0           # 친구와 같이 켜 둔 시간 세기 (초)
+        self._poke_pts = {}               # 콕 우정 점수는 10초에 한 번만
         self._pending_hello = set()
         self._last_chime = None
         self._chime_left = 0
@@ -3974,13 +4251,17 @@ class Gomrami(QWidget):
 
     def status_rect(self, s):
         """캐릭터 머리 위 작은 상태 메시지 칸 (말풍선이 떠 있으면 숨김)"""
-        if not s.status or s.bubble_text or s.slot.isNull():
+        left = self.focus_left(s)
+        if (not s.status and left <= 0) or s.bubble_text or s.slot.isNull():
             return None, ""
         if s is getattr(self, "_hovering", None) and self.has_hover_info(s):   # 날씨 칸이 대신 뜸
             return None, ""
         fm = QFontMetrics(self.status_font())
         maxw = max(70, s.size + self.friend_gap() - 4)          # 길면 ... 대신 줄바꿈
-        text = nl(s.status)
+        if left > 0:                                             # 집중 중이면 남은 시간
+            text = f"🔥 집중 {left // 60}:{left % 60:02d}"
+        else:
+            text = nl(s.status)
         br = fm.boundingRect(QRect(0, 0, int(maxw - 10), 2000), WRAP_FLAGS, text)
         w, h = br.width() + 10, br.height() + 4
         ir = s.image_rect()
@@ -4042,6 +4323,197 @@ class Gomrami(QWidget):
             p.drawText(r, WRAP_FLAGS, text)
             p.restore()
 
+    # ---- 같이 자기: 옆자리 친구도 자고 있으면 서로 기대기
+    def _update_lean(self):
+        row = sorted((x for x in self.sprites() if not x.slot.isNull()), key=lambda x: x.slot.center().x())
+        for x in row:
+            x.lean = 0
+        def asleep(x):
+            return x.sleeping and (x is self.me or x.online)
+        i = 0
+        while i < len(row) - 1:
+            a, b = row[i], row[i + 1]
+            if asleep(a) and asleep(b):
+                a.lean, b.lean = 1, -1
+                i += 2
+            else:
+                i += 1
+
+    # ---- 생일 🎂
+    def today_mmdd(self):
+        return datetime.date.today().strftime("%m-%d")
+
+    def is_bday(self, s):
+        b = (self.cfg.get("birthday") or "") if s is self.me else (s.bday or "")
+        return bool(b) and b == self.today_mmdd()
+
+    def cake_rect(self, s):
+        if s.slot.isNull() or not self.is_bday(s):
+            return None
+        ir = s.image_rect()
+        sz = max(14.0, ir.width() * 0.38)
+        y = (ir.bottom() - sz) if self.flipped else ir.top()
+        return QRectF(ir.left() - sz * 0.15, y - (sz * -0.1 if self.flipped else sz * 0.1), sz, sz)
+
+    def _paint_cakes(self, p):
+        for s in self.sprites():
+            r = self.cake_rect(s)
+            pm = emoji_pixmap("🎂") if r is not None else None
+            if pm is not None:
+                p.drawPixmap(r, pm, QRectF(pm.rect()))
+
+    def _check_birthdays(self):
+        """생일인 날 처음 한 번: 축하 말풍선 + 🎉"""
+        today = self.today_mmdd() + datetime.date.today().strftime("-%Y")
+        shown = self.cfg.setdefault("bday_shown", {})
+        for s in self.sprites():
+            if not self.is_bday(s):
+                continue
+            key = "me" if s is self.me else s.uid
+            if shown.get(key) == today or s.slot.isNull():
+                continue
+            shown[key] = today
+            save_config(self.cfg)
+            text = "생일 축하해요! 🎂" if s is self.me else f"오늘 {s.name} 생일이에요! 🎉"
+            s.set_bubble(text, 6000, queue=True)
+            self.burst(s, ("🎉", "🎊", "🎈"), 6)
+
+    def burst(self, s, items, n=5):
+        """캐릭터 머리 위로 이모지 몇 개 퐁퐁"""
+        ir = s.image_rect()
+        now_m = time.monotonic()
+        px = int(max(16, min(32, s.size * 0.34)))
+        up = 1 if self.flipped else -1
+        y0 = ir.bottom() if self.flipped else ir.top()
+        for i in range(n):
+            self.particles.append({
+                "text": items[i % len(items)], "px": px, "x": ir.left() + ir.width() * random.uniform(0.1, 0.9), "y": y0,
+                "vx": random.uniform(-40, 40), "vy": up * random.uniform(50, 90),
+                "t0": now_m + i * 0.08, "life": 1.4, "rot": random.uniform(-25, 25)})
+        if not self.ptimer.isActive():
+            self._last_tick = now_m
+            self.ptimer.start()
+
+    # ---- 집중 타이머
+    def server_ms(self):
+        return self.net._now_server_ms() if self.net else time.time() * 1000
+
+    def focus_left(self, s):
+        """남은 집중 시간(초), 안 하면 0"""
+        end = self._focus_end if s is self.me else (s.focus_end if (s.online and s.focus_end) else 0)
+        if not end:
+            return 0
+        return max(0, int((end - self.server_ms()) / 1000))
+
+    def start_focus(self):
+        try:
+            mins = max(1, min(180, int(self.cfg.get("focus_minutes", 25))))
+        except (TypeError, ValueError):
+            mins = 25
+        self._focus_end = self.server_ms() + mins * 60000
+        if self.net:
+            self.net.set_focus(self._focus_end)
+        self.me.set_bubble(f"{mins}분 집중 시작! 🔥", 2500)
+        self.place()
+
+    def stop_focus(self, done=False):
+        self._focus_end = 0
+        if self.net:
+            self.net.set_focus(None)
+        if done:
+            self.sound(self.cfg.get("chime_sound"))
+            self.me.set_bubble("집중 끝! 수고했어요 🎉", 5000)
+            self.burst(self.me, ("🎉", "✨"), 5)
+        self.place()
+
+    def _tick_focus(self):
+        if self._focus_end and self.focus_left(self.me) <= 0:
+            self.stop_focus(done=True)
+        elif any(self.focus_left(x) > 0 for x in self.sprites()):
+            self.place()                      # 남은 시간 칸 새로 그림
+
+    # ---- 쓰다듬기 · 응원
+    def _track_pet(self, s, pos):
+        """캐릭터 위에서 마우스를 좌우로 문지르면 쓰다듬기"""
+        now = time.time()
+        st = self._pet
+        if s is None:
+            self._pet = None
+            return
+        if st is None or st["s"] is not s:
+            self._pet = {"s": s, "x": pos.x(), "dir": 0, "rev": []}
+            return
+        dx = pos.x() - st["x"]
+        if abs(dx) < 5:
+            return
+        d = 1 if dx > 0 else -1
+        if st["dir"] and d != st["dir"]:
+            st["rev"].append(now)
+        st["dir"], st["x"] = d, pos.x()
+        st["rev"] = [t for t in st["rev"] if now - t < PET_WINDOW]
+        if len(st["rev"]) >= PET_REVERSALS:
+            st["rev"] = []
+            self.pet(s)
+
+    def pet(self, s, remote_name=None):
+        s.start_motion("happy", 1.0)
+        self.burst(s, ("💕", "💗"), 3)
+        if remote_name:
+            if time.time() - self._pet_bubble_at > 5:
+                self._pet_bubble_at = time.time()
+                s.set_bubble(f"{remote_name}의 쓰담쓰담 💕", 2500, queue=True)
+            return
+        if s is not self.me and self.net and s.uid and time.time() - self._pet_sent.get(s.uid, 0) > 3:
+            self._pet_sent[s.uid] = time.time()
+            self.net.send_event(s.uid, "pet")
+            self.add_friendship(s.uid, 2)
+
+    def cheer(self, s):
+        if not self.net or not s.uid:
+            return
+        if time.time() - self._cheer_sent.get(s.uid, 0) < 3:
+            return
+        self._cheer_sent[s.uid] = time.time()
+        text = self.cfg.get("cheer_text") or "화이팅!"
+        self.net.send_event(s.uid, "cheer", text)
+        self.burst(s, ("📣", "✨"), 4)
+        self.add_friendship(s.uid, 3)
+
+    # ---- 우정 레벨
+    @staticmethod
+    def level_for(points):
+        lv = 1
+        while points >= 25 * lv * (lv + 1):           # Lv.2 50점, Lv.3 150점, Lv.4 300점 …
+            lv += 1
+        return lv
+
+    def friendship(self, uid):
+        d = self.cfg.setdefault("friendship", {}).setdefault(uid, {"p": 0, "lv": 1})
+        if not isinstance(d.get("p"), (int, float)):
+            d["p"] = 0
+        return d
+
+    def add_friendship(self, uid, n, save=True):
+        if uid not in self.friends:
+            return
+        d = self.friendship(uid)
+        d["p"] = int(d["p"]) + int(n)
+        lv = self.level_for(d["p"])
+        if lv > int(d.get("lv", 1)):
+            d["lv"] = lv
+            s = self.friends[uid]
+            s.set_bubble(f"우정 레벨 {lv}! 💞", 4000, queue=True)
+            self.burst(s, ("💞", "✨"), 5)
+            save = True
+        if save:
+            save_config(self.cfg)
+
+    def friendship_text(self, uid):
+        d = self.friendship(uid)
+        lv = self.level_for(int(d["p"]))
+        need = 25 * lv * (lv + 1) - int(d["p"])
+        return f"우정 Lv.{lv} (다음 레벨까지 {need}점)"
+
     # ---- 하이파이브 · 접속 인사
     def _try_high_five(self, uid):
         now = time.time()
@@ -4053,6 +4525,7 @@ class Gomrami(QWidget):
         self._hf_sent.pop(uid, None)
         self._hf_recv.pop(uid, None)
         self._play_high_five(self.friends[uid])
+        self.add_friendship(uid, 10)
 
     def _play_high_five(self, s, my_text=None):
         """하이파이브 움직임 (s=None 이면 미리보기로 내 곰람이만)"""
@@ -4130,6 +4603,12 @@ class Gomrami(QWidget):
             self.me.sleeping = sleep
             self.update_mask()
             self.update()
+
+    def wake_minutes(self):
+        try:
+            return max(1, min(180, int(self.cfg.get("wake_minutes", 10))))
+        except (TypeError, ValueError):
+            return 10
 
     def night_range(self):
         def hour(key):
@@ -4422,9 +4901,12 @@ class Gomrami(QWidget):
             reg = reg.united(QRegion(s.slot.toAlignedRect().adjusted(-pad, 0, pad, 0)))
             if s.bubble_path is not None:
                 reg = reg.united(QRegion(s.bubble_rect.toAlignedRect()))
-            if s.motion is not None:           # 인사·하이파이브 중엔 넓게
+            if s.motion is not None or s.lean:           # 인사·하이파이브·기대어 자기 중엔 넓게
                 m = int(s.size * 0.4)
                 reg = reg.united(QRegion(s.image_rect().toAlignedRect().adjusted(-m, -m, m, m)))
+            cr = self.cake_rect(s)
+            if cr is not None:
+                reg = reg.united(QRegion(cr.toAlignedRect().adjusted(-2, -2, 2, 2)))
             sr, _ = self.status_rect(s)
             if sr is not None:
                 reg = reg.united(QRegion(sr.toAlignedRect().adjusted(-1, -1, 1, 1)))
@@ -4469,8 +4951,10 @@ class Gomrami(QWidget):
         p = QPainter(self)
         p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
                          | QPainter.RenderHint.TextAntialiasing)
+        self._update_lean()
         for s in self.sprites():
             s.paint(p)
+        self._paint_cakes(p)
         self._paint_status(p)
         self._paint_hover(p)
         self._paint_zzz(p)
@@ -4571,9 +5055,10 @@ class Gomrami(QWidget):
                 self.place()
             return
         s = self._sprite_at(e.position())
+        self._track_pet(s, e.position())
         if s and s is not self.me and not self.has_hover_info(s):     # 날씨 정보가 없는 친구는 이름만
             QToolTip.showText(e.globalPosition().toPoint(),
-                              f"{s.name} · {'접속 중' if s.online else '오프라인'}", self)
+                              f"{s.name} · {'접속 중' if s.online else '오프라인'} · 우정 Lv.{self.level_for(int(self.friendship(s.uid)['p']))}", self)
         else:
             QToolTip.hideText()
         hr, _ = self.hover_rect()
@@ -4602,7 +5087,7 @@ class Gomrami(QWidget):
         s.release()
         self.spawn_emoji(s)
         if s is self.me and s.sleeping:               # 밤에 졸고 있으면 깨우기 (10분 동안)
-            self._awake_until = time.time() + WAKE_MINUTES * 60
+            self._awake_until = time.time() + self.wake_minutes() * 60
             self._preview_sleep_until = 0.0
             self._update_sleep()
         if s is self.me and self.alarm_active():      # 알람이 울리는 중이면 누르면 꺼짐
@@ -4624,6 +5109,9 @@ class Gomrami(QWidget):
             if now - self._last_poke.get(s.uid, 0) > 0.7:
                 self._last_poke[s.uid] = now
                 self.net.poke(s.uid, self.cfg.get("poke_text") or "콕!")
+            if now - self._poke_pts.get(s.uid, 0) > 10:
+                self._poke_pts[s.uid] = now
+                self.add_friendship(s.uid, 1)
             self._hf_sent[s.uid] = now               # 친구도 몇 초 안에 나를 누르면 하이파이브
             self._try_high_five(s.uid)
 
@@ -4636,6 +5124,11 @@ class Gomrami(QWidget):
                 code = self.cfg.get("code") or "(연결 중)"
                 m.addAction(f"내 친구 코드 복사: {code}").triggered.connect(lambda *_: self._copy_code())
                 m.addAction("상태 메시지…").triggered.connect(lambda *_: self._edit_status())
+            left = self.focus_left(self.me)
+            if left > 0:
+                m.addAction(f"집중 그만 (남은 {left // 60}분)").triggered.connect(lambda *_: self.stop_focus())
+            else:
+                m.addAction(f"집중 시작 ({int(self.cfg.get('focus_minutes', 25))}분) 🔥").triggered.connect(lambda *_: self.start_focus())
             if self.friends:
                 m.addSeparator()
                 self._add_seat_actions(m, s)
@@ -4644,8 +5137,13 @@ class Gomrami(QWidget):
         else:
             t = m.addAction(f"{s.name} ({'접속 중' if s.online else '오프라인'})")
             t.setEnabled(False)
+            t2 = m.addAction(self.friendship_text(s.uid))
+            t2.setEnabled(False)
             m.addSeparator()
             m.addAction("대화하기…").triggered.connect(lambda *_, s=s: self.open_chat(s))
+            a = m.addAction("응원하기 📣")
+            a.triggered.connect(lambda *_, s=s: self.cheer(s))
+            a.setEnabled(bool(self.net and self.net.visible))
             m.addAction("이 친구 설정…").triggered.connect(lambda *_, s=s: self.open_settings("friends", s.uid))
             m.addSeparator()
             self._add_seat_actions(m, s)
@@ -4783,6 +5281,7 @@ class Gomrami(QWidget):
                 self.me.set_bubble("그림을 보내지 못했어요", 2500)
                 return
         self.net.message(uid, text, img_b64, sticker)
+        self.add_friendship(uid, 1)
         append_history(uid, True, text, name, sticker)
         secs = int(self.fpref(uid)["msg_time"])
         shown = text or ("(이모티콘)" if sticker else "(사진)")
@@ -5071,6 +5570,16 @@ class Gomrami(QWidget):
     def _check_hour(self):
         self._update_sleep()
         self._refresh_my_online()
+        self._tick_focus()
+        self._together_tick += 1
+        if self._together_tick >= 60:                 # 1분마다: 생일 확인, 같이 켜 둔 친구 우정 +1
+            self._together_tick = 0
+            self._check_birthdays()
+            if self.me.online and self.net:
+                for uid, fs in list(self.friends.items()):
+                    if fs.online:
+                        self.add_friendship(uid, 1, save=False)
+                save_config(self.cfg)
         now = datetime.datetime.now()
         key = (now.date(), now.hour)
         if now.minute == 0 and key != self._last_chime:
@@ -5170,6 +5679,8 @@ class Gomrami(QWidget):
                 save_config(self.cfg)
             self.net.set_emoji(self.cfg.get("click_emoji", ""))
             self.net.set_status(self.cfg.get("status") or "")
+            self.net.set_bday(self.cfg.get("birthday") or "")
+            self.net.set_focus(self._focus_end or None)
             self._wx_sent = "unset"
             self.share_wx()
             self._sleep_sent = None
@@ -5209,6 +5720,8 @@ class Gomrami(QWidget):
             s.online = info["online"]
             s.status = info.get("status") or ""
             s.wx = info.get("wx")
+            s.bday = info.get("bday") or ""
+            s.focus_end = info.get("focus") or 0
             if bool(info.get("sleep")) != s.sleeping:       # 친구가 조는 중이면 내 화면에서도 꾸벅꾸벅
                 s.sleeping = bool(info.get("sleep"))
                 self.update_mask()
@@ -5282,10 +5795,14 @@ class Gomrami(QWidget):
                         self._hf_recv[f] = time.time()
                         hf.append(f)
                     pokes[f] = pokes.get(f, 0) + 1
+                    if time.time() - self._poke_pts.get("r" + f, 0) > 10:      # 받은 콕도 우정 +1 (10초에 한 번)
+                        self._poke_pts["r" + f] = time.time()
+                        self.add_friendship(f, 1)
                     poke_texts[f] = str(m.get("text") or "콕!")[:20]
                     if pref["sound"] and ring is None:
                         ring = self.friend_sound(s, "poke")
                 elif t == "msg":
+                    self.add_friendship(f, 1)
                     text = str(m.get("text") or "")[:MSG_MAX]
                     stk = bool(m.get("stk"))
                     img_name = None
@@ -5317,9 +5834,22 @@ class Gomrami(QWidget):
                     s.online = True
                     self.update()
                     kb = m.get("kb")
+                    ev = m.get("ev")
                     if isinstance(kb, (int, float)) and not isinstance(kb, bool):   # 친구가 키보드 치는 중
                         if self._fresh(m, 6000):
                             self._friend_typing(f, int(kb), m.get("kv"))
+                    elif ev == "pet":                                  # 친구가 내 곰람이를 쓰다듬음
+                        if self._fresh(m, 15000):
+                            self.pet(self.me, remote_name=s.name)
+                            self.add_friendship(f, 2)
+                    elif ev == "cheer":                                # 친구의 응원
+                        if self._fresh(m, GREET_FRESH_MS):
+                            self.me.boing()
+                            self.me.set_bubble(nl(f"📣 {s.name}: " + str(m.get("text") or "화이팅!")[:60]), 4500, queue=True)
+                            self.burst(self.me, ("📣", "✨"), 4)
+                            if pref["sound"] and ring is None:
+                                ring = self.friend_sound(s, "poke")
+                            self.add_friendship(f, 3)
                     else:
                         self.net.tick_friends()
                 elif t == "bye":

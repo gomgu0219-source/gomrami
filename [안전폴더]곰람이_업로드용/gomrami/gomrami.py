@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.35"
+APP_VERSION = "1.0.36"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -1715,14 +1715,15 @@ class FirebaseNet:
         if self.ready:
             self.submit(self._upload_status, str(text or "")[:STATUS_MAX])
 
-    def set_texts(self, greet, hifive, pet="", petm="love"):
-        """인사·하이파이브·쓰다듬기 문구(와 쓰다듬기 반응)를 친구들도 보게 올리기"""
+    def set_texts(self, greet, hifive, pet="", petm="love", dizzy=""):
+        """인사·하이파이브·쓰다듬기·연타 문구(와 쓰다듬기 반응)를 친구들도 보게 올리기"""
         if self.ready:
             self.submit(self._upload_texts, str(greet or "")[:20], str(hifive or "")[:20], str(pet or "")[:30],
-                        "angry" if petm == "angry" else "love")
+                        "angry" if petm == "angry" else "love", str(dizzy or "")[:30])
 
-    def _upload_texts(self, greet, hifive, pet, petm="love"):
-        self._db("PATCH", f"users/{self.uid}/profile", {"greet": greet, "hifive": hifive, "pet": pet, "petm": petm})
+    def _upload_texts(self, greet, hifive, pet, petm="love", dizzy=""):
+        self._db("PATCH", f"users/{self.uid}/profile",
+                 {"greet": greet, "hifive": hifive, "pet": pet, "petm": petm, "dizzy": dizzy})
 
     def send_keys(self, fuids, n, strength):
         """키보드 친 횟수만 묶어서 친구에게 (어떤 키인지는 안 보냄). 접속 중으로 보일 때만"""
@@ -2026,6 +2027,7 @@ class FirebaseNet:
                 "hifive": str(ht)[:20] if isinstance(ht, str) else "",
                 "pet": str(pt)[:30] if isinstance(pt, str) else "",
                 "petm": "angry" if prof.get("petm") == "angry" else "love",
+                "dizzy": str(prof.get("dizzy"))[:30] if isinstance(prof.get("dizzy"), str) else "",
                 "stickers": fst,
                 "avatar": fav,
                 "fur": str(fur)[:9] if isinstance(fur, str) else None,
@@ -3402,6 +3404,7 @@ class SettingsWindow(QWidget):
             o.net.set_fur(o.my_fur())
         c["night_mode"] = self.night_ck.isChecked()
         c["night_start"], c["night_end"] = self.night_from.value(), self.night_to.value()
+        old_dz = c.get("dizzy_text") or "어지러워…"
         c["dizzy_text"] = self.dizzy_edit.text().strip()[:30] or "어지러워…"
         c["wake_minutes"] = self.wake_sp.value()
         c["focus_minutes"] = self.focus_sp.value()
@@ -3446,9 +3449,10 @@ class SettingsWindow(QWidget):
             pt = self.pet_edit.text().strip()[:30] or PET_DEFAULT[pm]
             c["pet_self_text"] = self.pet_self_edit.text().strip()[:30] or "헤헤 💕"
             if (gt, ht, pt, pm) != (c.get("greet_text") or "왔다!", c.get("hifive_text") or "하이파이브!",
-                                    c.get("pet_text") or PET_DEFAULT[c.get("pet_mood", "love")], c.get("pet_mood", "love")):
+                                    c.get("pet_text") or PET_DEFAULT[c.get("pet_mood", "love")], c.get("pet_mood", "love")) \
+                    or c["dizzy_text"] != old_dz:
                 c["greet_text"], c["hifive_text"], c["pet_text"], c["pet_mood"] = gt, ht, pt, pm
-                o.net.set_texts(gt, ht, pt, pm)
+                o.net.set_texts(gt, ht, pt, pm, c["dizzy_text"])
             c["share_typing"] = self.share_typing_ck.isChecked()
             c["cheer_text"] = self.cheer_edit.text().strip()[:40] or "화이팅!"
             vis = self.online_ck.isChecked()
@@ -4362,13 +4366,13 @@ class Gomrami(QWidget):
         self._hf_last = {}
         self._awake_until = 0.0     # 밤에 눌러서 깨운 시각 + 10분
         self._preview_sleep_until = 0.0   # 설정 창 '미리보기'로 잠깐 조는 중
-        self._taps = []                   # 내 곰람이를 누른 시각들 (연타 확인)
+        self._taps = {}                   # 캐릭터별 누른 시각들 (연타 확인, 내 곰람이는 "me")
         self._kb_count = 0                # 친구에게 보낼 키보드 친 횟수
         self._kb_timer = QTimer(self)
         self._kb_timer.setSingleShot(True)
         self._kb_timer.setInterval(2000)
         self._kb_timer.timeout.connect(self._flush_keys)
-        self._dizzy_last = 0.0
+        self._dizzy_last = {}
         self._pet = None                  # 쓰다듬기 (마우스 좌우 문지르기) 추적
         self._pet_sent = {}
         self._pet_bubble_at = 0.0
@@ -5178,12 +5182,15 @@ class Gomrami(QWidget):
         self.me.start_motion("wave", 1.6)
         self.me.set_bubble(nl(text or "왔다!"), 3000)
 
-    def play_dizzy(self, text=None):
-        """우다다 연타 반응: 비틀비틀 + 💫 + 말풍선"""
-        self.me.start_motion("dizzy", 1.4)
-        ir = self.me.image_rect()
+    def play_dizzy(self, text=None, s=None):
+        """우다다 연타 반응: 비틀비틀 + 💫 + 말풍선 (s 없으면 내 곰람이)"""
+        s = s or self.me
+        if s.slot.isNull():
+            return
+        s.start_motion("dizzy", 1.4)
+        ir = s.image_rect()
         now_m = time.monotonic()
-        px = int(max(16, min(30, self.me.size * 0.32)))
+        px = int(max(16, min(30, s.size * 0.32)))
         up = 1 if self.flipped else -1
         y0 = ir.bottom() if self.flipped else ir.top()
         for i in range(3):
@@ -5194,7 +5201,8 @@ class Gomrami(QWidget):
         if not self.ptimer.isActive():
             self._last_tick = now_m
             self.ptimer.start()
-        self.me.set_bubble(nl(text or self.cfg.get("dizzy_text") or "어지러워…"), 2500)
+        own = self.cfg.get("dizzy_text") if s is self.me else getattr(s, "dizzy_text", "")
+        s.set_bubble(nl(text or own or "어지러워…"), 2500)
 
     def preview_sleep(self):
         self._preview_sleep_until = time.time() + 6
@@ -5720,13 +5728,22 @@ class Gomrami(QWidget):
         if s is self.me and self.alarm_active():      # 알람이 울리는 중이면 누르면 꺼짐
             self.stop_alarm()
             return
-        if s is self.me:                               # 우다다 연타하면 어지러워함
+        key = "me" if s is self.me else s.uid        # 우다다 연타하면 어지러워함 (친구 캐릭터도)
+        if key:
             now = time.time()
-            self._taps = [t for t in self._taps if now - t < TAP_WINDOW] + [now]
-            if len(self._taps) >= TAP_COUNT and now - self._dizzy_last > 3:
-                self._taps = []
-                self._dizzy_last = now
-                self.play_dizzy()
+            taps = [t for t in self._taps.get(key, []) if now - t < TAP_WINDOW] + [now]
+            if len(taps) >= TAP_COUNT and now - self._dizzy_last.get(key, 0) > 3:
+                taps = []
+                self._dizzy_last[key] = now
+                self.play_dizzy(s=s)
+                if self.net and self.net.visible:      # 친구 화면에서도 어지러워함
+                    if s is self.me:
+                        for uid, fs in self.friends.items():
+                            if fs.online:
+                                self.net.send_event(uid, "dizzy", self.cfg.get("dizzy_text") or "어지러워…")
+                    elif s.online:
+                        self.net.send_event(s.uid, "dizzy_you")
+            self._taps[key] = taps
         if s is self.me:
             self.sound(self.cfg.get("click_sound"))
         else:
@@ -6366,7 +6383,7 @@ class Gomrami(QWidget):
             self._update_sleep()
             self.net.set_texts(self.cfg.get("greet_text") or "왔다!", self.cfg.get("hifive_text") or "하이파이브!",
                                self.cfg.get("pet_text") or PET_DEFAULT[self.cfg.get("pet_mood", "love")],
-                               self.cfg.get("pet_mood", "love"))
+                               self.cfg.get("pet_mood", "love"), self.cfg.get("dizzy_text") or "어지러워…")
             self.net.set_fur(self.my_fur())
             self.net.set_stickers(self.my_stickers_payload())
             self.net.set_avatar(self.my_avatar_b64())
@@ -6411,6 +6428,7 @@ class Gomrami(QWidget):
             s.hifive_text = info.get("hifive") or ""
             s.pet_text = info.get("pet") or ""
             s.pet_mood = info.get("petm") or "love"
+            s.dizzy_text = info.get("dizzy") or ""
             s.sounds = info.get("sounds") or {}
             s.click_emoji = info.get("emoji")
             s.fur = info.get("fur")
@@ -6538,6 +6556,12 @@ class Gomrami(QWidget):
                     elif ev == "launch_you":                           # 친구가 내 캐릭터를 꾹 눌러 발사
                         if self._fresh(m, 15000):
                             self.launch(self.me)
+                    elif ev == "dizzy":                                # 친구가 자기 캐릭터를 우다다 연타
+                        if self._fresh(m, 15000):
+                            self.play_dizzy(str(m.get("text") or "")[:30] or None, s)
+                    elif ev == "dizzy_you":                            # 친구가 내 캐릭터를 우다다 연타
+                        if self._fresh(m, 15000):
+                            self.play_dizzy(s=self.me)
                     elif ev == "cheer":                                # 친구의 응원
                         if self._fresh(m, GREET_FRESH_MS):
                             self.me.boing()

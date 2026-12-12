@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.34"
+APP_VERSION = "1.0.35"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -322,6 +322,34 @@ def make_avatar(img, side=AVATAR_SIDE):
     out.save(buf, "PNG")
     buf.close()
     return bytes(ba.data()) or None
+
+
+def default_avatar_path():
+    """프사를 안 정한 친구에게 쓰는 기본 프사 (카톡처럼 회색 사람 모양). 한 번 만들어 둠"""
+    path = os.path.join(AVATAR_DIR, "_default.png")
+    if os.path.isfile(path):
+        return path
+    side = AVATAR_SIDE
+    img = QImage(side, side, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    clip = QPainterPath()
+    clip.addEllipse(QRectF(0, 0, side, side))
+    p.setClipPath(clip)
+    p.fillRect(QRectF(0, 0, side, side), QColor("#c9d3de"))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#ffffff"))
+    p.drawEllipse(QRectF(side * 0.33, side * 0.2, side * 0.34, side * 0.34))          # 머리
+    p.drawEllipse(QRectF(side * 0.16, side * 0.6, side * 0.68, side * 0.62))          # 어깨
+    p.end()
+    try:
+        os.makedirs(AVATAR_DIR, exist_ok=True)
+        img.save(path, "PNG")
+    except Exception as e:
+        log(f"기본 프사 만들기 실패: {e}")
+        return ""
+    return path if os.path.isfile(path) else ""
 
 
 def encode_chat_image(img, side):
@@ -4052,6 +4080,12 @@ class ChatWindow(QWidget):
         return None
 
     def _anchor_clicked(self, url):
+        if (url if isinstance(url, str) else url.toString()).startswith("gavatar:"):
+            s = self.owner.friends.get(self.uid)
+            p = getattr(s, "avatar", "") if s else ""
+            if p and os.path.isfile(p):        # 친구 프사 크게 보기
+                self._show_image(p)
+            return
         n = self._img_name(url)
         if n:
             self._show_image(n)              # 누르면 크게 보기 (우클릭은 복사·저장 메뉴)
@@ -4185,19 +4219,33 @@ class ChatWindow(QWidget):
         state = "접속 중" if (s and s.online) else "오프라인"
         self.setWindowTitle(f"{name} ({state}) - 곰람이 대화")
         apath = getattr(s, "avatar", "") if s else ""
-        avatar = QUrl.fromLocalFile(apath).toString() if apath and os.path.isfile(apath) else ""
-        if avatar:
+        has_av = bool(apath and os.path.isfile(apath))
+        if has_av:
             self.setWindowIcon(QIcon(apath))
+        else:
+            apath = default_avatar_path()            # 프사가 없으면 카톡처럼 기본 프사
+        avatar = QUrl.fromLocalFile(apath).toString() if apath else ""
         rows, last_day = [], None
         hist = load_history(self.uid)
-        for m in (hist if self._limit is None else hist[-self._limit:]):
+        shown = hist if self._limit is None else hist[-self._limit:]
+
+        def _key(x):                                  # 같은 사람이 같은 분에 보낸 말은 한 묶음 (카톡처럼)
+            if not x:
+                return None
+            tt = datetime.datetime.fromtimestamp(x.get("t", 0))
+            return bool(x.get("me")), tt.strftime("%Y%m%d%H%M")
+
+        for idx, m in enumerate(shown):
             t = datetime.datetime.fromtimestamp(m.get("t", 0))
             day = t.strftime("%Y년 %m월 %d일")
             if day != last_day:
                 rows.append(f'<p align="center" style="color:#a39888; font-size:9pt;">— {day} —</p>')
                 last_day = day
+            k = _key(m)
+            first = idx == 0 or _key(shown[idx - 1]) != k
+            last = idx == len(shown) - 1 or _key(shown[idx + 1]) != k
             text = html_escape(str(m.get("text", ""))).replace("\n", "<br>")
-            hm = t.strftime("%H:%M")
+            hm = t.strftime("%H:%M") if last else ""      # 시각은 묶음의 마지막 말에만
             mine = bool(m.get("me"))
             pic = self._img_html(m)
             bubble = ""
@@ -4207,17 +4255,22 @@ class ChatWindow(QWidget):
             if mine:
                 rows.append(
                     '<table width="100%" cellspacing="0"><tr><td align="right">'
-                    f'<span style="color:#a39888; font-size:8pt;">{hm}</span>&nbsp;'
-                    f'{pic}{bubble}</td></tr></table>')
+                    + (f'<span style="color:#a39888; font-size:8pt;">{hm}</span>&nbsp;' if hm else "")
+                    + f'{pic}{bubble}</td></tr></table>')
             else:
-                av = ""
-                if avatar:                     # 친구 프사 (카톡처럼 왼쪽에)
-                    av = f'<td width="40" valign="top"><img src="{html_escape(avatar)}" width="34" height="34"></td>'
+                av = '<td width="44"></td>'
+                who = ""
+                if first:                      # 친구 프사·이름은 묶음의 첫 말에만 (카톡처럼 왼쪽에)
+                    if avatar:
+                        img = f'<img src="{html_escape(avatar)}" width="38" height="38">'
+                        if has_av:             # 누르면 프사 크게 보기
+                            img = f'<a href="gavatar:">{img}</a>'
+                        av = f'<td width="44" valign="top">{img}</td>'
+                    who = f'<span style="color:#7d6a5a; font-size:8pt;"><b>{html_escape(name)}</b></span><br>'
+                tm = f'<span style="color:#a39888; font-size:8pt;">{hm}</span>' if hm else ""
                 rows.append(
                     f'<table width="100%" cellspacing="0"><tr>{av}<td align="left">'
-                    f'<span style="color:#7d6a5a; font-size:8pt;"><b>{html_escape(name)}</b></span><br>'
-                    f'{pic}{bubble}'
-                    f'<span style="color:#a39888; font-size:8pt;">{hm}</span></td></tr></table>')
+                    f'{who}{pic}{bubble}{tm}</td></tr></table>')
         if not rows:
             rows.append('<p align="center" style="color:#a39888;">아직 대화가 없어요. 첫 메시지를 보내 보세요!</p>')
         sb = self.view.verticalScrollBar()

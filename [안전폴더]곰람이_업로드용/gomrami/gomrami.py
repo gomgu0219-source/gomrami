@@ -53,7 +53,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.37"
+APP_VERSION = "1.0.38"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -706,6 +706,9 @@ def _emoji_image(text, font):
         return None
     img = Image.new("RGBA", (w + 4, h + 4), (0, 0, 0, 0))
     ImageDraw.Draw(img).text((2 - bb[0], 2 - bb[1]), text, font=font, embedded_color=True)
+    box = img.getbbox()                     # 빈 가장자리는 잘라냄 (이모지가 작아 보이지 않게)
+    if box and (box[2] - box[0], box[3] - box[1]) != img.size:
+        img = img.crop((max(0, box[0] - 2), max(0, box[1] - 2), min(img.width, box[2] + 2), min(img.height, box[3] + 2)))
     return img
 
 
@@ -769,7 +772,10 @@ def emoji_pixmap(text):
             if not _NOTDEF:
                 nd = _emoji_image("\U0010FFFD", font)
                 _NOTDEF.append((nd.size, nd.tobytes()) if nd is not None else None)
-            img = _emoji_image(text, font)
+            ptxt = text                     # ⚙️ 처럼 뒤에 붙는 모양 지정 글자(FE0F)는 Pillow가 빈 칸으로 그려서 빼고 그림
+            if "\u200d" not in text and len(text.replace("\ufe0f", "").replace("\ufe0e", "")) == 1:
+                ptxt = text.replace("\ufe0f", "").replace("\ufe0e", "")
+            img = _emoji_image(ptxt, font)
             if img is not None and _NOTDEF[0] is not None and (img.size, img.tobytes()) == _NOTDEF[0]:
                 img = None                      # 글꼴에 없는 이모지
             if img is not None:
@@ -3491,7 +3497,7 @@ class RingMenu(QWidget):
 
     def __init__(self, center, items, title="", flipped=False, char_h=80.0, size=80):
         super().__init__(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.NoDropShadowWindowHint)
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setMouseTracking(True)
@@ -4411,6 +4417,7 @@ class Gomrami(QWidget):
         self.updater.none.connect(lambda msg: self.me.set_bubble(msg, 3500))
         self.updater.failed.connect(self._on_update_failed)
         self._update_path = None
+        self._started_at = time.monotonic()
         self.updater.downloaded.connect(self._on_update_downloaded)
         QTimer.singleShot(15000, self._auto_check_update)
         self.update_timer = QTimer(self)
@@ -5576,6 +5583,12 @@ class Gomrami(QWidget):
     def _keep_on_top(self):
         if not self._fs_hidden and not self._dragging:
             self.raise_()
+            ring = getattr(self, "_ring", None)        # 동그란 메뉴가 열려 있으면 메뉴가 항상 캐릭터보다 위에
+            try:
+                if ring is not None and ring.isVisible():
+                    ring.raise_()
+            except RuntimeError:                        # 이미 닫혀 지워짐
+                self._ring = None
 
     # ---- 그리기
     def paintEvent(self, _):
@@ -5796,6 +5809,8 @@ class Gomrami(QWidget):
             title = f"{s.name} · {self.title_for(lv)} Lv.{lv}"
         self._ring = RingMenu(center, items, title, self.flipped, ir.height(), s.size)
         self._ring.show()
+        self._ring.raise_()
+        self._ring.activateWindow()
 
     def _chat_pick(self):
         """대화: 친구가 한 명이면 바로, 여러 명이면 고르기 (안 읽은 친구가 맨 위)"""
@@ -5890,7 +5905,8 @@ class Gomrami(QWidget):
             self.updater.check()
 
     def _on_update_found(self, ver, url, notes, page):
-        """새 버전이 있으면 묻지 않고 조용히 받아서 바꿈 ('지금 확인'을 눌렀을 때만 말풍선으로 알려줌)"""
+        """새 버전이 있으면 말없이 받아 둠. 켠 직후면 바로 바꾸고, 쓰는 중이면 다음에 켤 때 바뀜
+        ('지금 확인'을 눌렀을 때만 말풍선으로 알려주고 바로 바꿈)"""
         manual = getattr(self.updater, "last_manual", False)
         if not Updater.can_replace_self():
             if manual:
@@ -5899,8 +5915,7 @@ class Gomrami(QWidget):
         if manual:
             self._update_now = True
             self.me.set_bubble(f"새 버전 {ver} 받는 중… 곧 다시 켜져요", 0)
-        elif ver not in self._declined:
-            self.me.set_bubble(UPDATE_BUBBLE, 0, queue=True)   # 누르면 바로 업데이트, 안 눌러도 쉴 때 알아서 바뀜
+        self._found_ver = ver
         if ver in self._declined:                   # 이미 받는 중이거나 받아 둠
             if manual and self._update_path:
                 self._apply_update_when_idle()
@@ -5917,7 +5932,12 @@ class Gomrami(QWidget):
 
     def _on_update_downloaded(self, path):
         self._update_path = path
-        self._apply_update_when_idle()
+        ver = getattr(self, "_found_ver", "")
+        if ver:                                      # 다음에 켤 때 바로 바꾸도록 적어 둠
+            self.cfg["pending_update"] = ver
+            save_config(self.cfg)
+        if getattr(self, "_update_now", False) or time.monotonic() - self._started_at < 300:
+            self._apply_update_when_idle()           # '지금 확인'을 눌렀거나 막 켠 참이면 바로 바꿈
 
     def _apply_update_when_idle(self):
         """대화창·설정 창을 쓰는 중이면 닫을 때까지 기다렸다가 바꿈"""
@@ -5934,6 +5954,8 @@ class Gomrami(QWidget):
             QTimer.singleShot(60000, self._apply_update_when_idle)
             return
         path, self._update_path = self._update_path, None
+        self.cfg.pop("pending_update", None)
+        save_config(self.cfg)
         try:
             Updater.replace_and_restart(path)
         except Exception as e:
@@ -6628,15 +6650,24 @@ def main():
         mac_hide_dock_icon()
     Win32.init()
     cfg = load_config()
+    pend = cfg.pop("pending_update", None)
     save_config(cfg)
+    if pend and "--updated" not in sys.argv and cfg.get("auto_update", True) and Updater.can_replace_self() \
+            and _ver_tuple(str(pend)) > _ver_tuple(APP_VERSION):     # 지난번에 받아 둔 새 버전이 있으면 켜자마자 조용히 바꿈
+        path = os.path.join(APP_DIR, f".{APP_ID}_update.exe")
+        try:
+            if os.path.getsize(path) >= 1_000_000:
+                Updater.replace_and_restart(path)
+                lock.unlock()
+                return 0
+        except Exception as e:
+            log(f"받아 둔 업데이트 적용 실패: {e}")
     preload_sound(cfg.get("chime_sound"))
     preload_sound(cfg.get("click_sound"))
     preload_sound(cfg.get("friend_click_sound"))
     preload_sound(cfg.get("message_sound"))
     w = Gomrami(cfg, load_firebase_config())
     w.show()
-    if "--updated" in sys.argv:              # 업데이트로 다시 켜졌으면 알려주기
-        QTimer.singleShot(1500, lambda: w.me.set_bubble(f"업데이트가 완료됐어요! ({APP_VERSION})", 4000))
     w.relayout()
     code = app.exec()
     lock.unlock()

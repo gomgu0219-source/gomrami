@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.42"
+APP_VERSION = "1.0.43"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
@@ -102,6 +102,7 @@ RPS = ("✌️", "✊", "🖐️")                                        # 가�
 RPS_BEATS = {"✌️": "🖐️", "✊": "✌️", "🖐️": "✊"}                # 이기는 쪽 → 지는 쪽
 RPS_PROMPT = "✊ 가위바위보 하자! (눌러서 내기)"
 NOTE_MAX = 40
+PAT_TEXT = "토닥토닥…"
 QA_MAX = 60
 IMPORT_DIR = os.path.join(DATA_DIR, "_import_pending")   # 불러온 설정은 다시 켤 때 적용
 BACKUP_ITEMS = ("config.json", "assets", "history", "stickers", "avatars", "presets")
@@ -3100,9 +3101,6 @@ class SettingsWindow(QWidget):
         f.addRow("응원 문구", _row(self.cheer_edit, self._emoji_btn(self.cheer_edit)))
         f.addRow("", _hint("친구 캐릭터 우클릭 → 응원하기 📣"))
         self._section(f, "쓰다듬기")
-        self.pet_self_edit = QLineEdit()
-        self.pet_self_edit.setMaxLength(30)
-        f.addRow("내가 쓰다듬으면", _row(self.pet_self_edit, self._emoji_btn(self.pet_self_edit)))
         self.pet_mood_cb = QComboBox()
         self.pet_mood_cb.addItem("좋아함 💕", "love")
         self.pet_mood_cb.addItem("화냄 💢", "angry")
@@ -3248,7 +3246,6 @@ class SettingsWindow(QWidget):
             self.online_ck.setChecked(bool(c.get("show_online", True)))
             self.share_typing_ck.setChecked(bool(c.get("share_typing", True)))
             self.cheer_edit.setText(c.get("cheer_text") or "화이팅!")
-            self.pet_self_edit.setText(c.get("pet_self_text") or "헤헤 💕")
             mood = c.get("pet_mood") if c.get("pet_mood") in PET_DEFAULT else "love"
             self.pet_mood_cb.blockSignals(True)
             self.pet_mood_cb.setCurrentIndex(max(0, self.pet_mood_cb.findData(mood)))
@@ -3614,7 +3611,6 @@ class SettingsWindow(QWidget):
             ht = self.hifive_edit.text().strip()[:20] or "하이파이브!"
             pm = self.pet_mood_cb.currentData() or "love"
             pt = self.pet_edit.text().strip()[:30] or PET_DEFAULT[pm]
-            c["pet_self_text"] = self.pet_self_edit.text().strip()[:30] or "헤헤 💕"
             if (gt, ht, pt, pm) != (c.get("greet_text") or "왔다!", c.get("hifive_text") or "하이파이브!",
                                     c.get("pet_text") or PET_DEFAULT[c.get("pet_mood", "love")], c.get("pet_mood", "love")) \
                     or c["dizzy_text"] != old_dz:
@@ -5457,16 +5453,16 @@ class Gomrami(QWidget):
     def pat(self, s):
         if not (self.net and s.uid):
             return
-        self.net.send_event(s.uid, "pat")
+        self.net.send_event(s.uid, "pat", PAT_TEXT)
         self.show_emote(s, "💤", 3.0)
         self.burst(s, ("💤", "🤚"), 3)
-        s.set_bubble("토닥토닥…", 2500, queue=True)
+        s.set_bubble(PAT_TEXT, 2500, queue=True)
         self.add_friendship(s.uid, 1)
 
     def patted(self, s):
         self.show_emote(self.me, "💤", 3.5)
         self.burst(self.me, ("💤", "💤", "🌙"), 4)
-        self.me.set_bubble(f"{s.name}이 토닥토닥 해줬어요 💤", 4000, queue=True)
+        self.me.set_bubble(f"{s.name}의 토닥토닥\n{PAT_TEXT} 💤", 4000, queue=True)     # 친구 화면에도 같은 문구
 
     # ---- 방해금지
     def dnd_on(self):
@@ -5790,13 +5786,11 @@ class Gomrami(QWidget):
             self.sound(self.friend_sound(s, "msg"))
 
     def pet(self, s, remote_name=None):
-        """내 캐릭터를 쓰다듬으면 좋아함. 친구 캐릭터는 그 친구가 정한 반응(기본 좋아함, 화냄 가능)"""
+        """내 캐릭터를 쓰다듬으면 좋아함. 친구 캐릭터는 그 친구가 정한 반응(기본 좋아함, 화냄 가능)
+        말풍선은 친구가 내 캐릭터를 쓰다듬었을 때만 (내가 쓰다듬을 땐 동작만)"""
         if s is self.me and not remote_name:
             s.start_motion("happy", 1.0)
             self.burst(s, ("💕", "💗"), 3)
-            if time.time() - self._pet_bubble_at > 5:
-                self._pet_bubble_at = time.time()
-                s.set_bubble(nl(self.cfg.get("pet_self_text") or "헤헤 💕"), 2500, queue=True)
             return
         mood = self.cfg.get("pet_mood") if remote_name else getattr(s, "pet_mood", "love")
         mood = mood if mood in PET_DEFAULT else "love"
@@ -5806,13 +5800,9 @@ class Gomrami(QWidget):
         else:
             s.start_motion("happy", 1.0)
             self.burst(s, ("💕", "💗"), 3)
-        if time.time() - self._pet_bubble_at > 5:
+        if remote_name and time.time() - self._pet_bubble_at > 5:   # 친구가 내 캐릭터를 쓰다듬음 → 내가 정한 문구
             self._pet_bubble_at = time.time()
-            if remote_name:                    # 친구가 내 캐릭터를 쓰다듬음 → 내가 정한 문구
-                text = f"{remote_name}의 쓰담쓰담\n" + nl(self.cfg.get("pet_text") or PET_DEFAULT[mood])
-            else:                              # 내가 친구 캐릭터를 쓰다듬음 → 친구가 정한 문구
-                text = nl(getattr(s, "pet_text", "") or PET_DEFAULT[mood])
-            s.set_bubble(text, 2500, queue=True)
+            s.set_bubble(f"{remote_name}의 쓰담쓰담\n" + nl(self.cfg.get("pet_text") or PET_DEFAULT[mood]), 2500, queue=True)
         if remote_name:
             return
         if s is not self.me and self.net and s.uid and time.time() - self._pet_sent.get(s.uid, 0) > 3:

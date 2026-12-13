@@ -28,16 +28,17 @@ import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 import urllib.request
 import wave
 from html import escape as html_escape
 
-from PySide6.QtCore import (QBuffer, QByteArray, QDate, QEasingCurve, QEvent, QIODevice, QLockFile, QMimeData, QObject,
+from PySide6.QtCore import (QBuffer, QByteArray, QDate, QDateTime, QEasingCurve, QEvent, QIODevice, QLockFile, QMimeData, QObject, QProcess,
                             QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader, QMovie,
                            QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion, QTextCharFormat, QTextCursor,
                            QTextDocument, QTransform)
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDateEdit, QFileDialog, QFormLayout, QFrame,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDateEdit, QDateTimeEdit, QDialog, QFileDialog, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
                                QSlider, QSpinBox, QStackedWidget, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout,
                                QMenu, QMessageBox, QToolTip, QWidget)
@@ -53,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.39"
+APP_VERSION = "1.0.40"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
@@ -100,6 +101,25 @@ RPS = ("✌️", "✊", "🖐️")                                        # 가�
 RPS_BEATS = {"✌️": "🖐️", "✊": "✌️", "🖐️": "✊"}                # 이기는 쪽 → 지는 쪽
 RPS_PROMPT = "✊ 가위바위보 하자! (눌러서 내기)"
 NOTE_MAX = 40
+QA_MAX = 60
+STEP_ASIDE_S = 30                 # 잠깐 비켜주기 (초)
+IMPORT_DIR = os.path.join(DATA_DIR, "_import_pending")   # 불러온 설정은 다시 켤 때 적용
+BACKUP_ITEMS = ("config.json", "assets", "history", "stickers", "avatars", "presets")
+HOTKEYS = {1: (0x47, "Ctrl+Alt+G", "캐릭터 숨기기·보이기"),
+           2: (0x43, "Ctrl+Alt+C", "최근 대화창 열기"),
+           3: (0x48, "Ctrl+Alt+H", "잠깐 비켜주기")}
+QUESTIONS = (
+    "오늘 점심 뭐 먹었어?", "요즘 제일 많이 듣는 노래는?", "오늘 기분을 날씨로 말하면?", "지금 제일 먹고 싶은 건?",
+    "요즘 빠져 있는 거 있어?", "이번 주말에 뭐 하고 싶어?", "오늘 제일 웃겼던 일은?", "최근에 산 것 중 제일 잘 산 건?",
+    "지금 책상 위에 뭐 있어?", "어릴 때 꿈이 뭐였어?", "요즘 자주 보는 영상은?", "오늘 몇 시에 일어났어?",
+    "가 보고 싶은 여행지는?", "요즘 고민 있어?", "제일 좋아하는 계절은?", "오늘 한 일 중에 제일 뿌듯한 건?",
+    "요즘 자주 쓰는 말은?", "인생 영화 하나만!", "지금 듣고 싶은 말은?", "최애 간식은?",
+    "오늘 하늘 봤어? 어땠어?", "잠들기 전에 주로 뭐 해?", "요즘 갖고 싶은 거?", "제일 좋아하는 색은?",
+    "오늘 누구랑 제일 많이 얘기했어?", "스트레스 풀 때 뭐 해?", "나를 동물로 표현하면?", "올해 꼭 해 보고 싶은 거?",
+    "요즘 응원하고 싶은 사람?", "최근에 감동받은 일?", "아침형? 저녁형?", "민초 vs 반민초?",
+    "부먹 vs 찍먹?", "오늘의 TMI 하나!", "요즘 하는 게임 있어?", "지금 몇 % 충전된 상태야?",
+    "가장 기억에 남는 생일은?", "요즘 잘 자고 있어?", "오늘 날 칭찬해 줄 점 하나!", "내일 기대되는 일?",
+)
 HOLD_LAUNCH_MS = 5_000           # 캐릭터를 5초 꾹 누르면 위로 발사 (이스터에그)
 PET_REVERSALS, PET_WINDOW = 4, 1.5   # 1.5초 안에 마우스를 좌우로 4번 문지르면 쓰다듬기
 TAP_COUNT, TAP_WINDOW = 5, 2.5   # 2.5초 안에 5번 우다다 누르면 어지러워함
@@ -1166,6 +1186,47 @@ class Win32:
             log(f"Windows 기능 초기화 실패: {e}")
 
     @classmethod
+    def set_click_through(cls, hwnd, on):
+        """창이 마우스를 그냥 통과시키게 (잠깐 비켜주기)"""
+        if not cls.ok:
+            return False
+        try:
+            u = cls.user32
+            get = getattr(u, "GetWindowLongPtrW", u.GetWindowLongW)
+            put = getattr(u, "SetWindowLongPtrW", u.SetWindowLongW)
+            get.restype, get.argtypes = cls.ct.c_ssize_t, [cls.wt.HWND, cls.ct.c_int]
+            put.restype, put.argtypes = cls.ct.c_ssize_t, [cls.wt.HWND, cls.ct.c_int, cls.ct.c_ssize_t]
+            ex = get(hwnd, -20)                                     # GWL_EXSTYLE
+            ex = (ex | 0x20 | 0x80000) if on else (ex & ~0x20)       # WS_EX_TRANSPARENT, WS_EX_LAYERED
+            put(hwnd, -20, ex)
+            return True
+        except Exception as e:
+            log(f"클릭 통과 설정 실패: {e}")
+            return False
+
+    @classmethod
+    def register_hotkey(cls, hwnd, hid, vk):
+        """Ctrl+Alt+글자 전역 단축키"""
+        if not cls.ok:
+            return False
+        try:
+            u = cls.user32
+            u.RegisterHotKey.restype = cls.wt.BOOL
+            u.RegisterHotKey.argtypes = [cls.wt.HWND, cls.ct.c_int, cls.wt.UINT, cls.wt.UINT]
+            return bool(u.RegisterHotKey(hwnd, hid, 0x0001 | 0x0002 | 0x4000, vk))   # ALT|CONTROL|NOREPEAT
+        except Exception as e:
+            log(f"단축키 등록 실패: {e}")
+            return False
+
+    @classmethod
+    def unregister_hotkey(cls, hwnd, hid):
+        if cls.ok:
+            try:
+                cls.user32.UnregisterHotKey(hwnd, hid)
+            except Exception:
+                pass
+
+    @classmethod
     def _rect(cls, hwnd):
         rc = cls.wt.RECT()
         if hwnd and cls.user32.GetWindowRect(hwnd, cls.ct.byref(rc)):
@@ -1777,6 +1838,11 @@ class FirebaseNet:
         if self.ready:
             self.submit(self._upload_prof_key, "bday", mmdd or None)
 
+    def set_prof(self, key, val):
+        """프로필 값 하나를 친구들도 보게 올리기 (None 이면 지움)"""
+        if self.ready:
+            self.submit(self._upload_prof_key, key, val)
+
     def set_focus(self, end_ms):
         if self.ready:
             self.submit(self._upload_prof_key, "focus", int(end_ms) if end_ms else None)
@@ -2048,6 +2114,8 @@ class FirebaseNet:
                 "pet": str(pt)[:30] if isinstance(pt, str) else "",
                 "petm": "angry" if prof.get("petm") == "angry" else "love",
                 "dizzy": str(prof.get("dizzy"))[:30] if isinstance(prof.get("dizzy"), str) else "",
+                "qa": ({"d": str(prof["qa"].get("d"))[:10], "a": str(prof["qa"].get("a"))[:QA_MAX]}
+                       if isinstance(prof.get("qa"), dict) and isinstance(prof["qa"].get("a"), str) else None),
                 "stickers": fst,
                 "avatar": fav,
                 "fur": str(fur)[:9] if isinstance(fur, str) else None,
@@ -3109,6 +3177,17 @@ class SettingsWindow(QWidget):
         chk.clicked.connect(lambda: self.o.updater.check(manual=True))
         f.addRow(_row(self.upd_ck, "stretch", chk))
         f.addRow(_hint(f"지금 버전: {APP_VERSION}"))
+        self.hotkey_ck = QCheckBox("단축키 쓰기")
+        f.addRow(self.hotkey_ck)
+        f.addRow(_hint("\n".join(f"{name}: {desc}" for _vk, name, desc in HOTKEYS.values())))
+        exp, imp = QPushButton("설정 내보내기…"), QPushButton("설정 불러오기…")
+        exp.setObjectName("light")
+        imp.setObjectName("light")
+        exp.clicked.connect(lambda: self.o.export_backup(self))
+        imp.clicked.connect(lambda: self.o.import_backup(self))
+        f.addRow(_row(exp, imp, "stretch"))
+        f.addRow(_hint("설정·대화 기록·친구·캐릭터를 파일 하나로 옮겨요 (새 컴퓨터로 옮길 때).\n"
+                       "로그인 정보도 들어 있으니 다른 사람에게 주지 마세요."))
         q = QPushButton(f"{APP_NAME} 종료")
         q.setObjectName("danger")
         q.clicked.connect(self.o._quit)
@@ -3157,6 +3236,7 @@ class SettingsWindow(QWidget):
         self._refresh_sounds()
         self.auto_ck.setChecked(bool(c.get("autostart")))
         self.upd_ck.setChecked(bool(c.get("auto_update", True)))
+        self.hotkey_ck.setChecked(bool(c.get("hotkeys", True)))
         if self.o.net:
             self.code_lb.setText(c.get("code") or "(연결 중)")
             self.name_edit.setText(c.get("name", ""))
@@ -3518,6 +3598,10 @@ class SettingsWindow(QWidget):
             c["autostart"] = self.auto_ck.isChecked()
             set_autostart(c["autostart"])
         c["auto_update"] = self.upd_ck.isChecked()
+        if bool(c.get("hotkeys", True)) != self.hotkey_ck.isChecked():
+            c["hotkeys"] = self.hotkey_ck.isChecked()
+            o._unregister_hotkeys()
+            o._register_hotkeys()
         if o.net:
             name = self.name_edit.text().strip()[:20]
             if name and name != c.get("name"):
@@ -3575,6 +3659,7 @@ class RingMenu(QWidget):
         self.hover = -1
         n = len(items)
         self.D = D = int(max(30, min(42, size * 0.42)))            # 캐릭터 크기에 맞춘 버튼 지름
+        self.STEP = 27.0 if n <= 7 else 24.0
         span = self.STEP * max(0, n - 1)
         # center = 캐릭터 발(뒤집혔으면 머리) 가운데. 버튼이 캐릭터를 가리지 않고, 서로 겹치지 않게
         R = max(char_h + D / 2 + 6, (D + 6) / math.radians(self.STEP) if n > 1 else 0)
@@ -3769,6 +3854,77 @@ class ImageViewer(QWidget):
             super().keyPressEvent(e)
 
 
+class ScheduleDialog(QDialog):
+    """예약 메시지: 정한 시각에 이 친구에게 자동으로 보내기 (곰람이가 켜져 있을 때 보내지고, 꺼져 있었으면 켤 때 보냄)"""
+
+    def __init__(self, owner, uid, name, parent=None):
+        super().__init__(parent)
+        self.o, self.uid = owner, uid
+        self.setWindowTitle(f"{name}에게 예약 메시지")
+        self.resize(380, 320)
+        lay = QVBoxLayout(self)
+        self.when = QDateTimeEdit(QDateTime.currentDateTime().addSecs(3600))
+        self.when.setCalendarPopup(True)
+        self.when.setDisplayFormat("yyyy-MM-dd  HH:mm")
+        self.when.setMinimumDateTime(QDateTime.currentDateTime())
+        self.text = QLineEdit()
+        self.text.setMaxLength(MSG_MAX)
+        self.text.setPlaceholderText("보낼 말")
+        add = QPushButton("예약하기")
+        add.clicked.connect(self._add)
+        lay.addWidget(QLabel("보낼 시각"))
+        lay.addWidget(self.when)
+        lay.addWidget(self.text)
+        lay.addWidget(add)
+        lay.addWidget(QLabel("예약된 메시지"))
+        self.lw = QListWidget()
+        lay.addWidget(self.lw, 1)
+        rm = QPushButton("선택한 예약 지우기")
+        rm.clicked.connect(self._remove)
+        lay.addWidget(rm)
+        hint = QLabel("곰람이가 켜져 있으면 그 시각에 보내져요. 꺼져 있었다면 다음에 켤 때 보내져요.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8a7f73; font-size:9pt;")
+        lay.addWidget(hint)
+        self._fill()
+
+    def _mine(self):
+        return [it for it in (self.o.cfg.get("scheduled") or []) if isinstance(it, dict) and it.get("uid") == self.uid]
+
+    def _fill(self):
+        self.lw.clear()
+        for it in sorted(self._mine(), key=lambda x: x.get("at", 0)):
+            when = datetime.datetime.fromtimestamp(float(it.get("at") or 0)).strftime("%m/%d %H:%M")
+            item = QListWidgetItem(f"{when}  {it.get('text', '')}")
+            item.setData(Qt.ItemDataRole.UserRole, it)
+            self.lw.addItem(item)
+
+    def _add(self):
+        t = self.text.text().strip()[:MSG_MAX]
+        if not t:
+            return
+        at = self.when.dateTime().toSecsSinceEpoch()
+        lst = self.o.cfg.setdefault("scheduled", [])
+        lst.append({"uid": self.uid, "text": t, "at": int(at)})
+        del lst[:-50]
+        save_config(self.o.cfg)
+        self.text.clear()
+        self._fill()
+
+    def _remove(self):
+        it = self.lw.currentItem()
+        if it is None:
+            return
+        target = it.data(Qt.ItemDataRole.UserRole)
+        lst = self.o.cfg.get("scheduled") or []
+        for i, x in enumerate(lst):
+            if x == target:
+                lst.pop(i)
+                break
+        save_config(self.o.cfg)
+        self._fill()
+
+
 class GalleryWindow(QWidget):
     """대화창에서 주고받은 사진 모아보기 (최근 것부터). 누르면 크게 보기, 우클릭은 복사·저장"""
     THUMB = 96
@@ -3950,8 +4106,13 @@ class ChatWindow(QWidget):
         gal.setText("🗂️")
         gal.setToolTip("사진 모아보기")
         gal.clicked.connect(self._open_gallery)
+        sch = QToolButton()
+        sch.setText("⏰")
+        sch.setToolTip("예약 메시지 (정한 시각에 자동으로 보내기)")
+        sch.clicked.connect(self._open_schedule)
         row.addWidget(find)
         row.addWidget(gal)
+        row.addWidget(sch)
         row.addWidget(pic)
         row.addWidget(self.input, 1)
         row.addWidget(self.count)
@@ -4182,6 +4343,10 @@ class ChatWindow(QWidget):
         self._viewer.show()
         self._viewer.raise_()
         self._viewer.activateWindow()
+
+    def _open_schedule(self):
+        f = self.owner.friends.get(self.uid)
+        ScheduleDialog(self.owner, self.uid, f.name if f else "친구", self).exec()
 
     def _open_gallery(self):
         f = self.owner.friends.get(self.uid)
@@ -4489,6 +4654,7 @@ class Gomrami(QWidget):
         self.updater.failed.connect(self._on_update_failed)
         self._update_path = None
         self._started_at = time.monotonic()
+        QTimer.singleShot(1500, self._register_hotkeys)
         self.updater.downloaded.connect(self._on_update_downloaded)
         QTimer.singleShot(15000, self._auto_check_update)
         self.update_timer = QTimer(self)
@@ -5236,6 +5402,272 @@ class Gomrami(QWidget):
                 self.start_walk(fs, send=True)
                 return
 
+    # ---- 오늘의 질문
+    @staticmethod
+    def question_of(day=None):
+        day = day or datetime.date.today()
+        return QUESTIONS[random.Random(day.toordinal() * 7919).randrange(len(QUESTIONS))]
+
+    def my_answer_today(self):
+        qa = self.cfg.get("q_ans") or {}
+        return qa.get("a") if isinstance(qa, dict) and qa.get("d") == datetime.date.today().isoformat() else ""
+
+    def _ask_question(self):
+        """하루에 한 번 오늘의 질문 말풍선 (친구가 있을 때)"""
+        today = datetime.date.today().isoformat()
+        if not self.friends or not self.net or self.cfg.get("q_day") == today or self.my_answer_today():
+            return
+        self.cfg["q_day"] = today
+        save_config(self.cfg)
+        self.me.set_bubble(f"❓ 오늘의 질문\n{self.question_of()}\n(눌러서 대답하기)", 60000, queue=True)
+
+    def answer_question(self):
+        if not self.net:
+            return
+        q = self.question_of()
+        cur = self.my_answer_today()
+        text, ok = QInputDialog.getText(None, APP_NAME, f"❓ 오늘의 질문\n{q}\n\n대답하면 친구들의 대답도 볼 수 있어요. ({QA_MAX}자까지)",
+                                        QLineEdit.EchoMode.Normal, cur)
+        text = (text or "").strip()[:QA_MAX]
+        if not ok or not text:
+            return
+        today = datetime.date.today().isoformat()
+        self.cfg["q_ans"] = {"d": today, "a": text}
+        save_config(self.cfg)
+        self.net.set_prof("qa", {"d": today, "a": text})
+        self.me.set_bubble(f"❓ {text}", 4000)
+        for f in self.friends.values():                   # 먼저 대답한 친구들 대답 보여주기
+            f._qa_shown = ""
+            self._show_friend_answer(f)
+
+    def _show_friend_answer(self, s):
+        qa = getattr(s, "qa", None)
+        today = datetime.date.today().isoformat()
+        if not qa or qa.get("d") != today or not qa.get("a"):
+            return
+        if not self.my_answer_today():                     # 내가 대답해야 친구 대답이 보임
+            return
+        if getattr(s, "_qa_shown", "") == qa["a"]:
+            return
+        s._qa_shown = qa["a"]
+        s.set_bubble(f"❓ {qa['a']}", 8000, queue=True)
+
+    # ---- 토닥토닥
+    def pat(self, s):
+        if not (self.net and s.uid):
+            return
+        self.net.send_event(s.uid, "pat")
+        self.show_emote(s, "💤", 3.0)
+        self.burst(s, ("💤", "🤚"), 3)
+        s.set_bubble("토닥토닥…", 2500, queue=True)
+        self.add_friendship(s.uid, 1)
+
+    def patted(self, s):
+        self.show_emote(self.me, "💤", 3.5)
+        self.burst(self.me, ("💤", "💤", "🌙"), 4)
+        self.me.set_bubble(f"{s.name}이 토닥토닥 해줬어요 💤", 4000, queue=True)
+
+    # ---- 방해금지
+    def dnd_on(self):
+        u = float(self.cfg.get("dnd_until") or 0)
+        return u < 0 or u > time.time()
+
+    def _dnd_menu(self):
+        if self.dnd_on():
+            self.set_dnd(0)
+            return
+        mid = datetime.datetime.combine(datetime.date.today() + datetime.timedelta(days=1), datetime.time())
+        items = [("🕐", "1시간", lambda: self.set_dnd(time.time() + 3600), True),
+                 ("🌙", "오늘 밤 12시까지", lambda: self.set_dnd(mid.timestamp()), True),
+                 ("🔕", "직접 끌 때까지", lambda: self.set_dnd(-1), True)]
+        self._sub_ring(self.me, items, "방해금지")
+
+    def set_dnd(self, until):
+        was = self.dnd_on()
+        self.cfg["dnd_until"] = until
+        save_config(self.cfg)
+        if self.dnd_on():
+            self.me.set_bubble("🔕 방해금지 켰어요\n(알림음·친구 말풍선 조용)", 2500)
+        elif was:
+            self._dnd_ended()
+        self.update()
+
+    def _dnd_ended(self):
+        n = int(self.cfg.pop("dnd_missed", 0) or 0)
+        save_config(self.cfg)
+        self.me.set_bubble("🔔 방해금지 끝!" + (f"\n그동안 메시지 {n}개 왔어요" if n else ""), 4000, queue=True)
+        self.update()
+
+    def _check_dnd(self):
+        u = float(self.cfg.get("dnd_until") or 0)
+        if u > 0 and u <= time.time():
+            self.cfg["dnd_until"] = 0
+            self._dnd_ended()
+
+    def _paint_dnd(self, p):
+        if not self.dnd_on() or self.me.slot.isNull():
+            return
+        pm = emoji_pixmap("🔕")
+        if pm is None:
+            return
+        ir = self.me.image_rect()
+        d = max(14.0, min(22.0, self.me.size * 0.24))
+        y = (ir.bottom() - d) if self.flipped else ir.top()
+        p.drawPixmap(fit_rect(pm, QRectF(ir.left(), y, d, d)), pm, QRectF(pm.rect()))
+
+    # ---- 잠깐 비켜주기 · 숨기기 · 단축키
+    def step_aside(self):
+        if getattr(self, "_aside", False):
+            return
+        self._aside = True
+        if sys.platform == "win32" and Win32.set_click_through(int(self.winId()), True):
+            self.setWindowOpacity(0.3)
+        else:
+            self.hide()
+        QTimer.singleShot(STEP_ASIDE_S * 1000, self._step_back)
+
+    def _step_back(self):
+        if not getattr(self, "_aside", False):
+            return
+        self._aside = False
+        if sys.platform == "win32":
+            Win32.set_click_through(int(self.winId()), False)
+        self.setWindowOpacity(1.0)
+        if not self._fs_hidden and not getattr(self, "_user_hidden", False):
+            self.show()
+            self.raise_()
+
+    def toggle_hidden(self):
+        self._user_hidden = not getattr(self, "_user_hidden", False)
+        if self._user_hidden:
+            self.hide()
+        elif not self._fs_hidden:
+            self.show()
+            self.raise_()
+
+    def open_recent_chat(self):
+        if not self.friends:
+            return
+        uid = self.cfg.get("last_unread") if self.cfg["unread"].get(self.cfg.get("last_unread")) else None
+        if uid not in self.friends:
+            best = -1.0
+            for f in self.friends:
+                h = load_history(f)
+                t = float(h[-1].get("t", 0)) if h else 0.0
+                if t > best:
+                    best, uid = t, f
+        self.open_chat(self.friends[uid])
+
+    def _register_hotkeys(self):
+        if sys.platform != "win32" or not self.cfg.get("hotkeys", True):
+            return
+        hwnd = int(self.winId())
+        self._hotkey_hwnd = hwnd
+        for hid, (vk, name, _) in HOTKEYS.items():
+            if not Win32.register_hotkey(hwnd, hid, vk):
+                log(f"단축키 {name} 등록 실패 (다른 프로그램이 쓰는 중일 수 있어요)")
+
+    def _unregister_hotkeys(self):
+        hwnd = getattr(self, "_hotkey_hwnd", None)
+        if hwnd:
+            for hid in HOTKEYS:
+                Win32.unregister_hotkey(hwnd, hid)
+            self._hotkey_hwnd = None
+
+    def nativeEvent(self, etype, message):
+        if sys.platform == "win32" and Win32.ok:
+            try:
+                if bytes(etype) == b"windows_generic_MSG":
+                    msg = Win32.wt.MSG.from_address(int(message))
+                    if msg.message == 0x0312:                       # WM_HOTKEY
+                        hid = int(msg.wParam)
+                        QTimer.singleShot(0, lambda: self._on_hotkey(hid))
+                        return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(etype, message)
+
+    def _on_hotkey(self, hid):
+        if hid == 1:
+            self.toggle_hidden()
+        elif hid == 2:
+            self.open_recent_chat()
+        elif hid == 3:
+            self.step_aside()
+
+    # ---- 예약 메시지
+    def _send_scheduled(self):
+        lst = self.cfg.get("scheduled") or []
+        if not lst or not (self.net and self.net.ready):
+            return
+        now = time.time()
+        keep = []
+        for it in lst:
+            if not isinstance(it, dict) or it.get("uid") not in self.friends:
+                continue
+            if float(it.get("at") or 0) <= now:
+                self.send_message(it["uid"], str(it.get("text") or ""))
+            else:
+                keep.append(it)
+        if len(keep) != len(lst):
+            self.cfg["scheduled"] = keep
+            save_config(self.cfg)
+
+    # ---- 설정 옮기기
+    def export_backup(self, parent=None):
+        name = f"곰람이_백업_{datetime.date.today().strftime('%Y%m%d')}.zip"
+        path, _ = QFileDialog.getSaveFileName(parent, "설정 내보내기", os.path.join(os.path.expanduser("~"), name), "ZIP (*.zip)")
+        if not path:
+            return
+        save_config(self.cfg)
+        try:
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                for item in BACKUP_ITEMS:
+                    full = os.path.join(DATA_DIR, item)
+                    if os.path.isfile(full):
+                        z.write(full, item)
+                    elif os.path.isdir(full):
+                        for root, _dirs, files in os.walk(full):
+                            for fn in files:
+                                fp = os.path.join(root, fn)
+                                z.write(fp, os.path.relpath(fp, DATA_DIR).replace(os.sep, "/"))
+            QMessageBox.information(parent, APP_NAME, "내보냈어요!\n\n이 파일에는 로그인 정보도 들어 있어요.\n"
+                                    "다른 사람에게 주지 말고, 내 새 컴퓨터에서만 '설정 불러오기'로 쓰세요.")
+        except Exception as e:
+            log(f"설정 내보내기 실패: {e}")
+            QMessageBox.warning(parent, APP_NAME, f"내보내지 못했어요: {e}")
+
+    def import_backup(self, parent=None):
+        path, _ = QFileDialog.getOpenFileName(parent, "설정 불러오기", os.path.expanduser("~"), "ZIP (*.zip)")
+        if not path:
+            return
+        try:
+            with zipfile.ZipFile(path) as z:
+                names = z.namelist()
+                ok = "config.json" in names and all(
+                    not n.startswith(("/", "\\")) and ".." not in n.replace("\\", "/").split("/") and ":" not in n
+                    and n.replace("\\", "/").split("/")[0] in BACKUP_ITEMS for n in names)
+                if not ok:
+                    QMessageBox.warning(parent, APP_NAME, "곰람이 백업 파일이 아니에요.")
+                    return
+                if QMessageBox.question(parent, APP_NAME, "지금 설정·대화 기록·친구가 이 백업으로 바뀌어요.\n"
+                                        "곰람이가 다시 켜지면서 적용돼요. 계속할까요?") != QMessageBox.StandardButton.Yes:
+                    return
+                shutil.rmtree(IMPORT_DIR, ignore_errors=True)
+                os.makedirs(IMPORT_DIR, exist_ok=True)
+                z.extractall(IMPORT_DIR)
+        except Exception as e:
+            log(f"설정 불러오기 실패: {e}")
+            QMessageBox.warning(parent, APP_NAME, f"불러오지 못했어요: {e}")
+            return
+        self._restart()
+
+    def _restart(self):
+        self._no_save = True
+        args = ["--updated"] if getattr(sys, "frozen", False) else [os.path.abspath(__file__), "--updated"]
+        QProcess.startDetached(sys.executable, args)
+        self._quit()
+
     def _check_birthdays(self):
         """생일인 날 처음 한 번: 축하 말풍선 + 🎉"""
         today = self.today_mmdd() + datetime.date.today().strftime("-%Y")
@@ -5607,7 +6039,8 @@ class Gomrami(QWidget):
     def greet(self, s):
         """친구가 켜면 친구 곰람이가 손 흔들며 인사"""
         s.start_motion("wave", 1.6)
-        s.set_bubble(nl(getattr(s, "greet_text", "") or "왔다!"), 3000, queue=True)   # 친구가 정한 인사
+        if not self.dnd_on():                    # 방해금지 중엔 손만 흔들고 말풍선은 안 띄움
+            s.set_bubble(nl(getattr(s, "greet_text", "") or "왔다!"), 3000, queue=True)   # 친구가 정한 인사
 
     # ---- 밤 모드 · 내 접속 표시
     def _update_sleep(self):
@@ -5965,8 +6398,9 @@ class Gomrami(QWidget):
                 self.hide()
             elif not fs and self._fs_hidden:
                 self._fs_hidden = False
-                self.show()
-                self.raise_()
+                if not getattr(self, "_user_hidden", False) and not (getattr(self, "_aside", False) and sys.platform != "win32"):
+                    self.show()
+                    self.raise_()
         if self._dragging:
             return
         a = self.compute_anchor()
@@ -6011,6 +6445,7 @@ class Gomrami(QWidget):
                 p.drawText(s.bubble_text_rect, TEXT_FLAGS, s.bubble_text)
         self._paint_particles(p)
         self._paint_note(p)
+        self._paint_dnd(p)
         br = self.badge_rect()
         if br is not None:              # 안 읽은 메시지 수
             n = self.unread_total()
@@ -6059,6 +6494,14 @@ class Gomrami(QWidget):
                             self._apply_update_when_idle()
                         else:
                             self.me.set_bubble("업데이트 받는 중… 곧 다시 켜져요", 0)
+                        return
+                    if e.button() == Qt.MouseButton.RightButton and b is not self.me and b.uid in self.friends and self.net:
+                        self.quick_reply(b)                                  # 친구 말풍선 우클릭 → 바로 답장
+                        return
+                    if b is self.me and (b.bubble_text or "").startswith("❓ 오늘의 질문"):
+                        b.bubble_timer.stop()
+                        b.clear_bubble()
+                        self.answer_question()
                         return
                     if b is not self.me and b.bubble_text == RPS_PROMPT:     # 가위바위보 신청 → 바로 내기
                         self._rps_menu(b)
@@ -6198,7 +6641,9 @@ class Gomrami(QWidget):
                 ("⚙️", "설정", lambda: self.open_settings(), True),
                 ("💬", "대화", self._chat_pick, bool(self.friends)),
                 ("😀", "감정표현", lambda: self._emote_menu(self.me), True),
-                ("📝", "상태 메시지", self._edit_status, bool(self.net)),
+                ("❓", "오늘의 질문", self.answer_question, bool(self.net)),
+                ("🔔" if self.dnd_on() else "🔕", "방해금지 끄기" if self.dnd_on() else "방해금지", self._dnd_menu, True),
+                ("👻", "잠깐 비켜주기", self.step_aside, True),
                 ("🔥", "집중 그만" if left > 0 else "집중 시작", (lambda: self.stop_focus()) if left > 0 else self.start_focus, True),
                 ("➕", "더보기", lambda: self._show_list_menu(s), True),
             ]
@@ -6209,6 +6654,7 @@ class Gomrami(QWidget):
                 ("💬", "대화", lambda s=s: self.open_chat(s), True),
                 ("📣", "응원하기", lambda s=s: self.cheer(s), on),
                 ("🎮", "놀기", lambda s=s: self._play_menu(s), True),
+                ("🤚", "토닥토닥", lambda s=s: self.pat(s), on and s.sleeping),
                 ("📅", "기념일", lambda s=s: self._show_friend_days(s), True),
                 ("⚙️", "이 친구 설정", lambda s=s: self.open_settings("friend_each", s.uid), True),
                 ("➕", "더보기", lambda s=s: self._show_list_menu(s), True),
@@ -6418,6 +6864,12 @@ class Gomrami(QWidget):
         self._my_bubble_text, self._my_bubble_uid = shown, uid
         if uid in self.chats:
             self.chats[uid].refresh()
+
+    def quick_reply(self, s):
+        text, ok = QInputDialog.getText(None, APP_NAME, f"{s.name}에게 답장 ({MSG_MAX}자까지)")
+        text = (text or "").strip()[:MSG_MAX]
+        if ok and text:
+            self.send_message(s.uid, text)
 
     def friend_name(self, uid):
         s = self.friends.get(uid)
@@ -6683,6 +7135,7 @@ class Gomrami(QWidget):
             self.me.bop(v)          # 미리보기
 
     def _quit(self):
+        self._unregister_hotkeys()
         if self.settings_win is not None and self.settings_win.isVisible():
             self.settings_win.close()          # 닫으면서 저장
         for w in list(self.chats.values()):
@@ -6706,6 +7159,10 @@ class Gomrami(QWidget):
             self._check_birthdays()
             self._check_anniversaries()
             self._maybe_walk()
+            self._check_dnd()
+            self._send_scheduled()
+            if time.monotonic() - self._started_at > 90:
+                self._ask_question()
             if self.me.online and self.net:
                 for uid, fs in list(self.friends.items()):
                     if fs.online:
@@ -6872,6 +7329,8 @@ class Gomrami(QWidget):
             s.pet_text = info.get("pet") or ""
             s.pet_mood = info.get("petm") or "love"
             s.dizzy_text = info.get("dizzy") or ""
+            s.qa = info.get("qa")
+            self._show_friend_answer(s)
             s.sounds = info.get("sounds") or {}
             s.click_emoji = info.get("emoji")
             s.fur = info.get("fur")
@@ -6975,6 +7434,10 @@ class Gomrami(QWidget):
                         self.cfg["last_unread"] = f
                         save_config(self.cfg)
                         unread_changed = True
+                    if self.dnd_on():                      # 방해금지: 말풍선·소리 없이 쌓아 둠
+                        self.cfg["dnd_missed"] = int(self.cfg.get("dnd_missed", 0) or 0) + 1
+                        save_config(self.cfg)
+                        continue
                     s.boing()
                     s.set_bubble(text or ("(이모티콘)" if stk else "(사진)"), int(pref["msg_time"]) * 1000, queue=True)
                     if pref["sound"]:
@@ -7025,6 +7488,10 @@ class Gomrami(QWidget):
                         mine = (self._rps_out.pop(f, None) or ("", 0))[0]
                         if self._fresh(m, 60000) and len(parts) == 2 and parts[1] in RPS:
                             self._rps_result(s, mine if mine in RPS else parts[0], parts[1])
+                    elif ev == "pat":                                  # 친구가 조는 나를 토닥토닥
+                        if self._fresh(m, 15000):
+                            self.patted(s)
+                            self.add_friendship(f, 1)
                     elif ev == "walk":                                 # 같이 산책
                         if self._fresh(m, 15000):
                             self.start_walk(s)
@@ -7054,6 +7521,8 @@ class Gomrami(QWidget):
                     s.online = False
                     s.sleeping = False
                     self.update()
+        if self.dnd_on():                                    # 방해금지: 콕 말풍선·알림음 조용
+            pokes, ring = {}, None
         # 꺼져 있는 동안 쌓인 콕은 친구별로 한 번에 묶어서
         for f, n in pokes.items():
             t = nl(poke_texts.get(f) or "콕!")
@@ -7098,6 +7567,19 @@ def main():
     if sys.platform == "darwin":
         mac_hide_dock_icon()
     Win32.init()
+    if os.path.isfile(os.path.join(IMPORT_DIR, "config.json")):     # 불러온 설정 백업 적용
+        try:
+            for item in BACKUP_ITEMS:
+                src, dst = os.path.join(IMPORT_DIR, item), os.path.join(DATA_DIR, item)
+                if os.path.exists(src):
+                    if os.path.isdir(dst):
+                        shutil.rmtree(dst)
+                    elif os.path.isfile(dst):
+                        os.remove(dst)
+                    shutil.move(src, dst)
+        except Exception as e:
+            log(f"설정 백업 적용 실패: {e}")
+        shutil.rmtree(IMPORT_DIR, ignore_errors=True)
     cfg = load_config()
     pend = cfg.pop("pending_update", None)
     save_config(cfg)

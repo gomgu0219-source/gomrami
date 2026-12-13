@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.41"
+APP_VERSION = "1.0.42"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
@@ -103,12 +103,10 @@ RPS_BEATS = {"✌️": "🖐️", "✊": "✌️", "🖐️": "✊"}            
 RPS_PROMPT = "✊ 가위바위보 하자! (눌러서 내기)"
 NOTE_MAX = 40
 QA_MAX = 60
-STEP_ASIDE_S = 30                 # 잠깐 비켜주기 (초)
 IMPORT_DIR = os.path.join(DATA_DIR, "_import_pending")   # 불러온 설정은 다시 켤 때 적용
 BACKUP_ITEMS = ("config.json", "assets", "history", "stickers", "avatars", "presets")
 HOTKEYS = {1: (0x47, "Ctrl+Alt+G", "캐릭터 숨기기·보이기"),
-           2: (0x43, "Ctrl+Alt+C", "최근 대화창 열기"),
-           3: (0x48, "Ctrl+Alt+H", "잠깐 비켜주기")}
+           2: (0x43, "Ctrl+Alt+C", "최근 대화창 열기")}
 QUESTIONS = (
     "오늘 점심 뭐 먹었어?", "요즘 제일 많이 듣는 노래는?", "오늘 기분을 날씨로 말하면?", "지금 제일 먹고 싶은 건?",
     "요즘 빠져 있는 거 있어?", "이번 주말에 뭐 하고 싶어?", "오늘 제일 웃겼던 일은?", "최근에 산 것 중 제일 잘 산 건?",
@@ -1185,25 +1183,6 @@ class Win32:
             cls.ok = True
         except Exception as e:
             log(f"Windows 기능 초기화 실패: {e}")
-
-    @classmethod
-    def set_click_through(cls, hwnd, on):
-        """창이 마우스를 그냥 통과시키게 (잠깐 비켜주기)"""
-        if not cls.ok:
-            return False
-        try:
-            u = cls.user32
-            get = getattr(u, "GetWindowLongPtrW", u.GetWindowLongW)
-            put = getattr(u, "SetWindowLongPtrW", u.SetWindowLongW)
-            get.restype, get.argtypes = cls.ct.c_ssize_t, [cls.wt.HWND, cls.ct.c_int]
-            put.restype, put.argtypes = cls.ct.c_ssize_t, [cls.wt.HWND, cls.ct.c_int, cls.ct.c_ssize_t]
-            ex = get(hwnd, -20)                                     # GWL_EXSTYLE
-            ex = (ex | 0x20 | 0x80000) if on else (ex & ~0x20)       # WS_EX_TRANSPARENT, WS_EX_LAYERED
-            put(hwnd, -20, ex)
-            return True
-        except Exception as e:
-            log(f"클릭 통과 설정 실패: {e}")
-            return False
 
     @classmethod
     def register_hotkey(cls, hwnd, hid, vk):
@@ -5537,28 +5516,7 @@ class Gomrami(QWidget):
         y = (ir.bottom() - d) if self.flipped else ir.top()
         p.drawPixmap(fit_rect(pm, QRectF(ir.left(), y, d, d)), pm, QRectF(pm.rect()))
 
-    # ---- 잠깐 비켜주기 · 숨기기 · 단축키
-    def step_aside(self):
-        if getattr(self, "_aside", False):
-            return
-        self._aside = True
-        if sys.platform == "win32" and Win32.set_click_through(int(self.winId()), True):
-            self.setWindowOpacity(0.3)
-        else:
-            self.hide()
-        QTimer.singleShot(STEP_ASIDE_S * 1000, self._step_back)
-
-    def _step_back(self):
-        if not getattr(self, "_aside", False):
-            return
-        self._aside = False
-        if sys.platform == "win32":
-            Win32.set_click_through(int(self.winId()), False)
-        self.setWindowOpacity(1.0)
-        if not self._fs_hidden and not getattr(self, "_user_hidden", False):
-            self.show()
-            self.raise_()
-
+    # ---- 숨기기 · 단축키
     def toggle_hidden(self):
         self._user_hidden = not getattr(self, "_user_hidden", False)
         if self._user_hidden:
@@ -5614,8 +5572,6 @@ class Gomrami(QWidget):
             self.toggle_hidden()
         elif hid == 2:
             self.open_recent_chat()
-        elif hid == 3:
-            self.step_aside()
 
     # ---- 예약 메시지
     def _send_scheduled(self):
@@ -6420,7 +6376,7 @@ class Gomrami(QWidget):
                 self.hide()
             elif not fs and self._fs_hidden:
                 self._fs_hidden = False
-                if not getattr(self, "_user_hidden", False) and not (getattr(self, "_aside", False) and sys.platform != "win32"):
+                if not getattr(self, "_user_hidden", False):
                     self.show()
                     self.raise_()
         if self._dragging:
@@ -6665,7 +6621,6 @@ class Gomrami(QWidget):
                 ("😀", "감정표현", lambda: self._emote_menu(self.me), True),
                 ("❓", "오늘의 질문", self.answer_question, bool(self.net)),
                 ("🔔" if self.dnd_on() else "🔕", "방해금지 끄기" if self.dnd_on() else "방해금지", self._dnd_menu, True),
-                ("👻", "잠깐 비켜주기", self.step_aside, True),
                 ("🔥", "집중 그만" if left > 0 else "집중 시작", (lambda: self.stop_focus()) if left > 0 else self.start_focus, True),
                 ("➕", "더보기", lambda: self._show_list_menu(s), True),
             ]

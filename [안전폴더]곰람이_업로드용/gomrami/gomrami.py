@@ -54,8 +54,9 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.40"
+APP_VERSION = "1.0.41"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
+UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -2202,7 +2203,7 @@ class Updater(QObject):
         return urllib.request.urlopen(req, timeout=timeout)
 
     def check(self, manual=False):
-        if not self.enabled() or self.busy:
+        if not self.enabled() or (self.busy and not manual):     # '지금 확인'은 자동 확인 중이어도 다시 확인
             if manual and not self.enabled():
                 self.none.emit("업데이트 주소가 아직 설정되지 않았어요.")
             return
@@ -2219,6 +2220,11 @@ class Updater(QObject):
                 url = f"https://github.com/{UPDATE_REPO}/releases/download/v{ver}/{UPDATE_ASSET}"
                 page = f"https://github.com/{UPDATE_REPO}/releases/tag/v{ver}"
                 if ver and _ver_tuple(ver) > _ver_tuple(APP_VERSION):
+                    if not self._asset_ready(url):       # 릴리스는 올라왔는데 exe를 아직 만드는 중
+                        log(f"새 버전 {ver} 파일 준비 중 (나중에 다시 확인)")
+                        if manual:
+                            self.none.emit(f"새 버전 {ver}을(를) 만드는 중이에요.\n몇 분 뒤에 다시 확인할게요.")
+                        return
                     self.found.emit(ver, url, "", page)
                 elif manual:
                     self.none.emit(f"지금이 최신 버전이에요. ({APP_VERSION})")
@@ -2230,7 +2236,21 @@ class Updater(QObject):
                 self.busy = False
         threading.Thread(target=work, daemon=True).start()
 
+    def _asset_ready(self, url):
+        try:
+            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": f"{APP_ID}/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return 200 <= r.status < 400
+        except urllib.error.HTTPError as e:
+            return e.code not in (404, 410)
+        except Exception:
+            return True                                  # 확인이 안 되면 받아 보기
+
     def download(self, url):
+        if getattr(self, "dl_busy", False):            # 이미 받는 중이면 또 받지 않음
+            return
+        self.dl_busy = True
+
         def work():
             try:
                 dest = os.path.join(APP_DIR, f".{APP_ID}_update.exe")
@@ -2240,8 +2260,10 @@ class Updater(QObject):
                 if os.path.getsize(tmp) < 1_000_000:
                     raise RuntimeError("받은 파일이 너무 작아요")
                 os.replace(tmp, dest)
+                self.dl_busy = False
                 self.downloaded.emit(dest)
             except Exception as e:
+                self.dl_busy = False
                 log(f"업데이트 받기 실패: {e}")
                 self.failed.emit(str(e))
         threading.Thread(target=work, daemon=True).start()
@@ -5664,7 +5686,7 @@ class Gomrami(QWidget):
 
     def _restart(self):
         self._no_save = True
-        args = ["--updated"] if getattr(sys, "frozen", False) else [os.path.abspath(__file__), "--updated"]
+        args = ["--restarted"] if getattr(sys, "frozen", False) else [os.path.abspath(__file__), "--restarted"]
         QProcess.startDetached(sys.executable, args)
         self._quit()
 
@@ -6486,7 +6508,7 @@ class Gomrami(QWidget):
                     if b is self.me and self.alarm_active():
                         self.stop_alarm()
                         return
-                    if b is self.me and b.bubble_text == UPDATE_BUBBLE:   # 업데이트 말풍선 → 지금 바로 업데이트
+                    if b is self.me and (b.bubble_text == UPDATE_BUBBLE or (b.bubble_text or "").startswith(UPDATE_READY)):
                         b.bubble_timer.stop()
                         b.clear_bubble()
                         self._update_now = True
@@ -6778,8 +6800,8 @@ class Gomrami(QWidget):
         self.updater.download(url)
 
     def _on_update_failed(self, msg):
-        log(f"업데이트 받기 실패: {msg}")
         self._declined.clear()                      # 다음 확인 때 다시 받기
+        QTimer.singleShot(3 * 60 * 1000, self._auto_check_update)   # 3분 뒤 한 번 더
         if getattr(self, "_update_now", False):
             self._update_now = False
             self.me.set_bubble("업데이트를 받지 못했어요. 인터넷 연결을 확인해 주세요.", 3500)
@@ -6791,7 +6813,10 @@ class Gomrami(QWidget):
             self.cfg["pending_update"] = ver
             save_config(self.cfg)
         if getattr(self, "_update_now", False) or time.monotonic() - self._started_at < 300:
+            self.me.set_bubble(f"새 버전 {ver}(으)로 바꾸는 중… 곧 다시 켜져요", 0)
             self._apply_update_when_idle()           # '지금 확인'을 눌렀거나 막 켠 참이면 바로 바꿈
+        else:                                        # 쓰는 중이면 알려만 주고 다음에 켤 때 바뀜
+            self.me.set_bubble(f"{UPDATE_READY} {ver} 준비됐어요!\n다시 켜면 바뀌어요 (누르면 지금 바로)", 20000, queue=True)
 
     def _apply_update_when_idle(self):
         """대화창·설정 창을 쓰는 중이면 닫을 때까지 기다렸다가 바꿈"""
@@ -7554,9 +7579,10 @@ def main():
     # 중복 실행 방지
     lock = QLockFile(LOCK_PATH)
     lock.setStaleLockTime(0)      # 살아 있는 곰람이의 잠금은 오래돼도 유지 (꺼진 곰람이 잠금은 자동 해제)
-    wait_ms = 20000 if "--updated" in sys.argv else 200   # 업데이트 직후엔 예전 곰람이가 꺼질 때까지 기다림
+    again = "--updated" in sys.argv or "--restarted" in sys.argv
+    wait_ms = 20000 if again else 200   # 업데이트·다시 켜기 직후엔 예전 곰람이가 꺼질 때까지 기다림
     if not lock.tryLock(wait_ms):
-        if "--updated" not in sys.argv:
+        if not again:
             QMessageBox.information(None, APP_NAME, "곰람이가 이미 실행 중이에요.")
         return 0
     if getattr(sys, "frozen", False):
@@ -7600,6 +7626,8 @@ def main():
     w = Gomrami(cfg, load_firebase_config())
     w.show()
     w.relayout()
+    if "--updated" in sys.argv:              # 업데이트로 다시 켜졌으면 알려주기
+        QTimer.singleShot(2000, lambda: w.me.set_bubble(f"업데이트 완료! 🎉 ({APP_VERSION})", 5000, queue=True))
     code = app.exec()
     lock.unlock()
     return code

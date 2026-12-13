@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.45"
+APP_VERSION = "1.0.46"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
@@ -103,6 +103,14 @@ RPS_BEATS = {"✌️": "🖐️", "✊": "✌️", "🖐️": "✊"}            
 RPS_PROMPT = "✊ 가위바위보 하자! (눌러서 내기)"
 NOTE_MAX = 40
 PAT_TEXT = "토닥토닥…"
+# 내가 정하는 대사 (내 캐릭터가 말함, 친구 화면에도 그대로). {이름} {일} {선물} 을 쓰면 바꿔 넣음
+LINE_DEFAULTS = {"welcome": "오랜만이야! 🥹", "kiss_emoji": "💋", "kiss_face": "😳", "kiss": "쪽! 💋",
+                 "pat": "토닥토닥… 💤", "gift": "냠냠! {선물}", "win": "이겼다! 🎉", "lose": "졌다… 😢", "draw": "비겼다!"}
+SHARED_LINES = ("kiss_face", "kiss", "pat", "gift", "win", "lose", "draw")
+LINE_FIELDS = (("welcome", "오랜만에 친구가 오면", 40), ("kiss_emoji", "뽀뽀 보낼 때 이모지", 12),
+               ("kiss_face", "뽀뽀 받으면 표정", 12), ("kiss", "뽀뽀 받으면 대사", 30), ("pat", "토닥토닥 받으면", 30),
+               ("gift", "선물 받으면", 30), ("win", "가위바위보 이기면", 30), ("lose", "가위바위보 지면", 30),
+               ("draw", "가위바위보 비기면", 30))
 LONG_AWAY_S = 2 * 24 * 3600       # 이만큼 못 보다가 친구가 오면 "오랜만이야!" 하고 반김
 QA_MAX = 60
 IMPORT_DIR = os.path.join(DATA_DIR, "_import_pending")   # 불러온 설정은 다시 켤 때 적용
@@ -2096,6 +2104,8 @@ class FirebaseNet:
                 "pet": str(pt)[:30] if isinstance(pt, str) else "",
                 "petm": "angry" if prof.get("petm") == "angry" else "love",
                 "dizzy": str(prof.get("dizzy"))[:30] if isinstance(prof.get("dizzy"), str) else "",
+                "lines": ({k: str(v)[:30] for k, v in prof["lines"].items() if k in SHARED_LINES and isinstance(v, str)}
+                          if isinstance(prof.get("lines"), dict) else {}),
                 "qa": ({"d": str(prof["qa"].get("d"))[:10], "a": str(prof["qa"].get("a"))[:QA_MAX]}
                        if isinstance(prof.get("qa"), dict) and isinstance(prof["qa"].get("a"), str) else None),
                 "stickers": fst,
@@ -3112,6 +3122,15 @@ class SettingsWindow(QWidget):
         f.addRow("친구가 쓰다듬으면", _row(self.pet_edit, self._emoji_btn(self.pet_edit)))
         f.addRow("", _hint("캐릭터 위에서 마우스를 좌우로 문지르면 쓰다듬기.\n"
                            "친구가 내 캐릭터를 쓰다듬으면 위에서 고른 반응과 문구가 양쪽 화면에 떠요."))
+        self._section(f, "놀기 대사")
+        self.line_edits = {}
+        for key, label, mx in LINE_FIELDS:
+            ed = QLineEdit()
+            ed.setMaxLength(mx)
+            self.line_edits[key] = ed
+            f.addRow(label, _row(ed, self._emoji_btn(ed)))
+        f.addRow("", _hint("내 캐릭터가 하는 말이에요. 친구 화면에도 그대로 떠요. '/'는 줄바꿈.\n"
+                           "{이름} → 친구 이름, {일} → 못 본 날 수 (오랜만), {선물} → 받은 선물 이모지"))
         f = self._tab("🧸  친구별 설정", "friend_each")
         self.friend_cb = QComboBox()
         self.friend_cb.currentIndexChanged.connect(self._friend_changed)
@@ -3252,6 +3271,8 @@ class SettingsWindow(QWidget):
             self.pet_mood_cb.setCurrentIndex(max(0, self.pet_mood_cb.findData(mood)))
             self.pet_mood_cb.blockSignals(False)
             self.pet_edit.setText(c.get("pet_text") or PET_DEFAULT[mood])
+            for key, ed in self.line_edits.items():
+                ed.setText((c.get("lines") or {}).get(key) or LINE_DEFAULTS[key])
             self.gap_sp.setValue(self.o.friend_gap())
             self.fedits = {}
             self.cur_uid = None
@@ -3617,6 +3638,11 @@ class SettingsWindow(QWidget):
                     or c["dizzy_text"] != old_dz:
                 c["greet_text"], c["hifive_text"], c["pet_text"], c["pet_mood"] = gt, ht, pt, pm
                 o.net.set_texts(gt, ht, pt, pm, c["dizzy_text"])
+            new_lines = {k: (ed.text().strip()[:dict((a, m) for a, _l, m in LINE_FIELDS)[k]] or LINE_DEFAULTS[k])
+                         for k, ed in self.line_edits.items()}
+            if new_lines != {k: o.my_line(k) for k in LINE_DEFAULTS}:
+                c["lines"] = new_lines
+                o.share_lines()
             c["share_typing"] = self.share_typing_ck.isChecked()
             c["cheer_text"] = self.cheer_edit.text().strip()[:40] or "화이팅!"
             vis = self.online_ck.isChecked()
@@ -5229,7 +5255,7 @@ class Gomrami(QWidget):
     def _eat(self, s, emo, text):
         s.start_motion("happy", 1.0)
         self.burst(s, ("💕", emo), 3)
-        s.set_bubble(nl(text), 3500, queue=True)
+        s.set_bubble(text, 3500, queue=True)
 
     def send_gift(self, s, emo):
         if not (self.net and s.uid) or time.time() - self._gift_sent.get(s.uid, 0) < 3:
@@ -5237,7 +5263,7 @@ class Gomrami(QWidget):
         self._gift_sent[s.uid] = time.time()
         self.net.send_event(s.uid, "gift", emo)
         self.stat(s.uid, "gift_out")
-        self._fly(self.me, s, emo, lambda: self._eat(s, emo, f"냠냠! {emo}"))
+        self._fly(self.me, s, emo, lambda: self._eat(s, emo, self.line_of(s, "gift", 선물=emo)))
         self.add_friendship(s.uid, 3)
 
     def _rps_menu(self, s):
@@ -5260,7 +5286,7 @@ class Gomrami(QWidget):
         self._rps_out[s.uid] = (mine, time.time())
         self.net.send_event(s.uid, "rps", mine)
         self.show_emote(self.me, "❔", 3.0)
-        self.me.set_bubble(f"{s.name}에게 가위바위보 신청!", 3000, queue=True)
+        self.me.set_bubble("가위바위보!", 3000, queue=True)
 
     def _rps_result(self, s, mine, their):
         """mine = 내가 낸 것, their = 친구(s)가 낸 것"""
@@ -5271,16 +5297,16 @@ class Gomrami(QWidget):
             if mine == their:
                 for x in (self.me, s):
                     x.start_motion("wave", 1.0)
-                self.me.set_bubble("비겼다!", 2500, queue=True)
+                    x.set_bubble(self.line_of(x, "draw"), 2500, queue=True)
                 self.stat(s.uid, "rps_draw")
                 return
             win, lose = (self.me, s) if RPS_BEATS.get(mine) == their else (s, self.me)
             self.stat(s.uid, "rps_win" if win is self.me else "rps_lose")
             win.start_motion("happy", 1.2)
             self.burst(win, ("🎉", "✨"), 4)
-            win.set_bubble("이겼다! 🎉", 2500, queue=True)
+            win.set_bubble(self.line_of(win, "win"), 2500, queue=True)
             lose.start_motion("sad", 1.4)
-            lose.set_bubble("졌다… 😢", 2500, queue=True)
+            lose.set_bubble(self.line_of(lose, "lose"), 2500, queue=True)
             if win is self.me:
                 self.add_friendship(s.uid, 2)
         QTimer.singleShot(700, done)
@@ -5529,8 +5555,27 @@ class Gomrami(QWidget):
         self.stat(s.uid, "pat_out")
         self.show_emote(s, "💤", 3.0)
         self.burst(s, ("💤", "🤚"), 3)
-        s.set_bubble(PAT_TEXT, 2500, queue=True)
+        s.set_bubble(self.line_of(s, "pat"), 2500, queue=True)
         self.add_friendship(s.uid, 1)
+
+    # ---- 내가 정한 대사
+    def my_line(self, key):
+        return (self.cfg.get("lines") or {}).get(key) or LINE_DEFAULTS[key]
+
+    @staticmethod
+    def friend_line(s, key):
+        return (getattr(s, "lines", None) or {}).get(key) or LINE_DEFAULTS[key]
+
+    def line_of(self, s, key, **kw):
+        """s 캐릭터의 대사 (나면 내 설정, 친구면 친구가 정한 것). {이름} {일} {선물} 바꿔 넣기"""
+        t = self.my_line(key) if s is self.me else self.friend_line(s, key)
+        for k, v in kw.items():
+            t = t.replace("{" + k + "}", str(v))
+        return nl(t)
+
+    def share_lines(self):
+        if self.net:
+            self.net.set_prof("lines", {k: self.my_line(k) for k in SHARED_LINES})
 
     # ---- 우정 도감
     def stat(self, uid, key, n=1):
@@ -5570,26 +5615,27 @@ class Gomrami(QWidget):
         DexWindow(self, s).exec()
 
     # ---- 뽀뽀
-    def _kiss_anim(self, a, b):
-        """a가 b 쪽으로 폴짝 → 💋 날아감 → b가 발그레"""
+    def _kiss_anim(self, a, b, emo=None):
+        """a가 b 쪽으로 폴짝 → 뽀뽀 이모지 날아감 → b가 정한 표정·대사"""
         if a.slot.isNull() or b.slot.isNull():
             return
+        emo = emo or self.my_line("kiss_emoji")
         d = 1 if b.image_rect().center().x() >= a.image_rect().center().x() else -1
         a.start_motion("hifive", 0.7, d)
         self.show_emote(a, "😚", 1.8)
 
         def land():
             b.start_motion("happy", 1.0)
-            self.show_emote(b, "😳", 2.2)
-            self.burst(b, ("💗", "💕", "💋"), 4)
-            b.set_bubble("쪽! 💋", 2500, queue=True)
-        self._fly(a, b, "💋", land)
+            self.show_emote(b, self.line_of(b, "kiss_face"), 2.2)
+            self.burst(b, ("💗", "💕", emo), 4)
+            b.set_bubble(self.line_of(b, "kiss"), 2500, queue=True)
+        self._fly(a, b, emo, land)
 
     def kiss(self, s):
         if not (self.net and s.uid) or time.time() - self._gift_sent.get("kiss:" + s.uid, 0) < 3:
             return
         self._gift_sent["kiss:" + s.uid] = time.time()
-        self.net.send_event(s.uid, "kiss")
+        self.net.send_event(s.uid, "kiss", self.my_line("kiss_emoji"))
         self.stat(s.uid, "kiss_out")
         self._kiss_anim(self.me, s)
         self.add_friendship(s.uid, 2)
@@ -5597,7 +5643,7 @@ class Gomrami(QWidget):
     def patted(self, s):
         self.show_emote(self.me, "💤", 3.5)
         self.burst(self.me, ("💤", "💤", "🌙"), 4)
-        self.me.set_bubble(f"{s.name}의 토닥토닥\n{PAT_TEXT} 💤", 4000, queue=True)     # 친구 화면에도 같은 문구
+        self.me.set_bubble(self.line_of(self.me, "pat", 이름=s.name), 4000, queue=True)    # 친구 화면에도 같은 대사
 
     # ---- 방해금지
     def dnd_on(self):
@@ -5937,7 +5983,7 @@ class Gomrami(QWidget):
             self.burst(s, ("💕", "💗"), 3)
         if remote_name and time.time() - self._pet_bubble_at > 5:   # 친구가 내 캐릭터를 쓰다듬음 → 내가 정한 문구
             self._pet_bubble_at = time.time()
-            s.set_bubble(f"{remote_name}의 쓰담쓰담\n" + nl(self.cfg.get("pet_text") or PET_DEFAULT[mood]), 2500, queue=True)
+            s.set_bubble(nl(self.cfg.get("pet_text") or PET_DEFAULT[mood]), 2500, queue=True)
         if remote_name:
             return
         if s is not self.me and self.net and s.uid and time.time() - self._pet_sent.get(s.uid, 0) > 3:
@@ -5955,6 +6001,7 @@ class Gomrami(QWidget):
         text = self.cfg.get("cheer_text") or "화이팅!"
         self.net.send_event(s.uid, "cheer", text)
         self.stat(s.uid, "cheer_out")
+        self.me.set_bubble(nl("📣 " + text), 3000, queue=True)     # 응원하는 내 캐릭터가 말함
         self.burst(s, ("📣", "✨"), 4)
         self.add_friendship(s.uid, 3)
 
@@ -6157,7 +6204,7 @@ class Gomrami(QWidget):
             self.burst(self.me, ("🎉", "💞", "✨"), 5)
             self.burst(s, ("💞",), 3)
             if not self.dnd_on():
-                self.me.set_bubble(f"오랜만이야, {s.name}! 🥹\n({days}일 만이야)", 5000, queue=True)
+                self.me.set_bubble(self.line_of(self.me, "welcome", 이름=s.name, 일=days), 5000, queue=True)
             self.stat(s.uid, "welcome")
         save_config(self.cfg)
 
@@ -7408,6 +7455,7 @@ class Gomrami(QWidget):
             self.net.set_texts(self.cfg.get("greet_text") or "왔다!", self.cfg.get("hifive_text") or "하이파이브!",
                                self.cfg.get("pet_text") or PET_DEFAULT[self.cfg.get("pet_mood", "love")],
                                self.cfg.get("pet_mood", "love"), self.cfg.get("dizzy_text") or "어지러워…")
+            self.share_lines()
             self.net.set_fur(self.my_fur())
             self.net.set_stickers(self.my_stickers_payload())
             self.net.set_avatar(self.my_avatar_b64())
@@ -7454,6 +7502,7 @@ class Gomrami(QWidget):
             s.pet_mood = info.get("petm") or "love"
             s.dizzy_text = info.get("dizzy") or ""
             s.qa = info.get("qa")
+            s.lines = info.get("lines") or {}
             self._show_friend_answer(s)
             s.sounds = info.get("sounds") or {}
             s.click_emoji = info.get("emoji")
@@ -7600,7 +7649,7 @@ class Gomrami(QWidget):
                     elif ev == "gift":                                 # 친구가 보낸 선물
                         emo = str(m.get("text") or "")[:12]
                         if self._fresh(m, 15000) and emo in GIFTS:
-                            self._fly(s, self.me, emo, lambda s=s, emo=emo: self._eat(self.me, emo, f"{s.name}의 선물 {emo} 냠냠!"))
+                            self._fly(s, self.me, emo, lambda s=s, emo=emo: self._eat(self.me, emo, self.line_of(self.me, "gift", 선물=emo, 이름=s.name)))
                             self.stat(f, "gift_in")
                             self.add_friendship(f, 3)
                     elif ev == "rps":                                  # 가위바위보 신청 받음
@@ -7616,7 +7665,7 @@ class Gomrami(QWidget):
                             self._rps_result(s, mine if mine in RPS else parts[0], parts[1])
                     elif ev == "kiss":                                 # 친구가 뽀뽀
                         if self._fresh(m, 15000):
-                            self._kiss_anim(s, self.me)
+                            self._kiss_anim(s, self.me, str(m.get("text") or "")[:12] or None)
                             self.stat(f, "kiss_in")
                             self.add_friendship(f, 2)
                     elif ev == "pat":                                  # 친구가 조는 나를 토닥토닥
@@ -7643,7 +7692,7 @@ class Gomrami(QWidget):
                     elif ev == "cheer":                                # 친구의 응원
                         if self._fresh(m, GREET_FRESH_MS):
                             self.me.boing()
-                            self.me.set_bubble(nl(f"📣 {s.name}: " + str(m.get("text") or "화이팅!")[:60]), 4500, queue=True)
+                            s.set_bubble(nl("📣 " + str(m.get("text") or "화이팅!")[:60]), 4500, queue=True)   # 응원한 친구 캐릭터가 말함
                             self.stat(f, "cheer_in")
                             self.burst(self.me, ("📣", "✨"), 4)
                             if pref["sound"] and ring is None:

@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.43"
+APP_VERSION = "1.0.44"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
@@ -5138,6 +5138,7 @@ class Gomrami(QWidget):
                                                          for g in GIFTS], "선물 고르기"), on),
             ("✊", "가위바위보", lambda s=s: self._rps_menu(s), on),
             ("🚶", "같이 산책", lambda s=s: self.start_walk(s, send=True), on),
+            ("💋", "뽀뽀", lambda s=s: self.kiss(s), on),
             ("📌", "쪽지 붙이기", lambda s=s: self.send_note(s), on),
             ("👉", "콕 찌르기", lambda s=s: self._poke_from_menu(s), on),
         ]
@@ -5458,6 +5459,30 @@ class Gomrami(QWidget):
         self.burst(s, ("💤", "🤚"), 3)
         s.set_bubble(PAT_TEXT, 2500, queue=True)
         self.add_friendship(s.uid, 1)
+
+    # ---- 뽀뽀
+    def _kiss_anim(self, a, b):
+        """a가 b 쪽으로 폴짝 → 💋 날아감 → b가 발그레"""
+        if a.slot.isNull() or b.slot.isNull():
+            return
+        d = 1 if b.image_rect().center().x() >= a.image_rect().center().x() else -1
+        a.start_motion("hifive", 0.7, d)
+        self.show_emote(a, "😚", 1.8)
+
+        def land():
+            b.start_motion("happy", 1.0)
+            self.show_emote(b, "😳", 2.2)
+            self.burst(b, ("💗", "💕", "💋"), 4)
+            b.set_bubble("쪽! 💋", 2500, queue=True)
+        self._fly(a, b, "💋", land)
+
+    def kiss(self, s):
+        if not (self.net and s.uid) or time.time() - self._gift_sent.get("kiss:" + s.uid, 0) < 3:
+            return
+        self._gift_sent["kiss:" + s.uid] = time.time()
+        self.net.send_event(s.uid, "kiss")
+        self._kiss_anim(self.me, s)
+        self.add_friendship(s.uid, 2)
 
     def patted(self, s):
         self.show_emote(self.me, "💤", 3.5)
@@ -7458,6 +7483,10 @@ class Gomrami(QWidget):
                         mine = (self._rps_out.pop(f, None) or ("", 0))[0]
                         if self._fresh(m, 60000) and len(parts) == 2 and parts[1] in RPS:
                             self._rps_result(s, mine if mine in RPS else parts[0], parts[1])
+                    elif ev == "kiss":                                 # 친구가 뽀뽀
+                        if self._fresh(m, 15000):
+                            self._kiss_anim(s, self.me)
+                            self.add_friendship(f, 2)
                     elif ev == "pat":                                  # 친구가 조는 나를 토닥토닥
                         if self._fresh(m, 15000):
                             self.patted(s)

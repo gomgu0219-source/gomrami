@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.46"
+APP_VERSION = "1.0.47"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
@@ -3878,6 +3878,47 @@ class ImageViewer(QWidget):
             super().keyPressEvent(e)
 
 
+class QaLogWindow(QDialog):
+    """오늘의 질문 모아보기 (최근 것부터). 오늘 질문의 친구 대답은 내가 대답해야 보임"""
+
+    def __init__(self, owner):
+        super().__init__(None)
+        self.setWindowTitle("📚 오늘의 질문 모아보기")
+        self.resize(420, 560)
+        self.setStyleSheet("QDialog { background: #f4f1ec; } QTextBrowser { background: #ffffff; border: 1px solid #ddd6cc;"
+                           " border-radius: 10px; padding: 8px; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; }")
+        o = owner
+        e = html_escape
+        log = o.cfg.get("qa_log") or {}
+        today = datetime.date.today().isoformat()
+        parts = []
+        for day in sorted(log, reverse=True):
+            it = log[day] if isinstance(log[day], dict) else {}
+            mine = str(it.get("me") or "")
+            my_txt = e(mine) if mine else "<span style='color:#b5aa9c;'>(대답 안 함)</span>"
+            lines = [f'<tr><td style="padding:2px 8px 2px 0; color:#7d6a5a;"><b>나</b></td>'
+                     f'<td style="padding:2px 0;">{my_txt}</td></tr>']
+            names = it.get("n") or {}
+            for uid, ans in (it.get("f") or {}).items():
+                fs = o.friends.get(uid)
+                nm = fs.name if fs is not None else names.get(uid, "친구")
+                shown = e(str(ans)) if (day != today or mine) else "<span style='color:#b5aa9c;'>🔒 내가 대답하면 보여요</span>"
+                lines.append(f'<tr><td style="padding:2px 8px 2px 0; color:#7d6a5a;"><b>{e(nm)}</b></td>'
+                             f'<td style="padding:2px 0;">{shown}</td></tr>')
+            parts.append(f'<p style="color:#a39888; font-size:9pt; margin-bottom:2px;">{e(day)}</p>'
+                         f'<p style="font-size:11pt; margin-top:0;"><b>❓ {e(str(it.get("q") or ""))}</b></p>'
+                         f'<table cellspacing="0">{"".join(lines)}</table><hr>')
+        if not parts:
+            parts.append('<p style="color:#9a8f82;">아직 모인 질문이 없어요.<br>내 캐릭터 우클릭 → ❓ 오늘의 질문 → ✏️ 대답하기</p>')
+        tb = QTextBrowser()
+        tb.setHtml("".join(parts))
+        lay = QVBoxLayout(self)
+        lay.addWidget(tb)
+        close = QPushButton("닫기")
+        close.clicked.connect(self.accept)
+        lay.addWidget(close)
+
+
 class DexWindow(QDialog):
     """우정 도감: 이 친구와 함께한 기록과 모은 배지"""
 
@@ -5530,6 +5571,7 @@ class Gomrami(QWidget):
         self.cfg["q_ans"] = {"d": today, "a": text}
         save_config(self.cfg)
         self.net.set_prof("qa", {"d": today, "a": text})
+        self.record_qa(today, q, "me", text)
         self.me.set_bubble(f"❓ {text}", 4000)
         for f in self.friends.values():                   # 먼저 대답한 친구들 대답 보여주기
             f._qa_shown = ""
@@ -5540,12 +5582,42 @@ class Gomrami(QWidget):
         today = datetime.date.today().isoformat()
         if not qa or qa.get("d") != today or not qa.get("a"):
             return
+        self.record_qa(today, self.question_of(), s.uid, qa["a"])   # 모아보기용으로 적어 둠
         if not self.my_answer_today():                     # 내가 대답해야 친구 대답이 보임
             return
         if getattr(s, "_qa_shown", "") == qa["a"]:
             return
         s._qa_shown = qa["a"]
         s.set_bubble(f"❓ {qa['a']}", 8000, queue=True)
+
+    def _qa_menu(self):
+        items = [("✏️", "대답하기", self.answer_question, bool(self.net)),
+                 ("📚", "모아보기", self.show_qa_log, True)]
+        self._sub_ring(self.me, items, "오늘의 질문")
+
+    def record_qa(self, day, q, who, ans):
+        """질문 모아보기 기록: 날짜별 질문, 내 대답, 친구들 대답"""
+        if not who or not ans:
+            return
+        log = self.cfg.setdefault("qa_log", {})
+        e = log.setdefault(day, {"q": q, "me": "", "f": {}})
+        if who == "me":
+            if e.get("me") == ans:
+                return
+            e["me"] = ans
+        else:
+            f = e.setdefault("f", {})
+            if f.get(who) == ans:
+                return
+            f[who] = ans
+            if self.friends.get(who) is not None:
+                e.setdefault("n", {})[who] = self.friends[who].name     # 나중에 친구가 없어도 이름 보이게
+        for k in sorted(log)[:-365]:                       # 1년치만
+            log.pop(k, None)
+        save_config(self.cfg)
+
+    def show_qa_log(self):
+        QaLogWindow(self).exec()
 
     # ---- 토닥토닥
     def pat(self, s):
@@ -6807,7 +6879,7 @@ class Gomrami(QWidget):
                 ("⚙️", "설정", lambda: self.open_settings(), True),
                 ("💬", "대화", self._chat_pick, bool(self.friends)),
                 ("😀", "감정표현", lambda: self._emote_menu(self.me), True),
-                ("❓", "오늘의 질문", self.answer_question, bool(self.net)),
+                ("❓", "오늘의 질문", self._qa_menu, bool(self.net)),
                 ("🔔" if self.dnd_on() else "🔕", "방해금지 끄기" if self.dnd_on() else "방해금지", self._dnd_menu, True),
                 ("🔥", "집중 그만" if left > 0 else "집중 시작", (lambda: self.stop_focus()) if left > 0 else self.start_focus, True),
                 ("➕", "더보기", lambda: self._show_list_menu(s), True),

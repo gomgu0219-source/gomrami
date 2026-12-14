@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.47"
+APP_VERSION = "1.0.48"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
@@ -129,6 +129,7 @@ QUESTIONS = (
     "부먹 vs 찍먹?", "오늘의 TMI 하나!", "요즘 하는 게임 있어?", "지금 몇 % 충전된 상태야?",
     "가장 기억에 남는 생일은?", "요즘 잘 자고 있어?", "오늘 날 칭찬해 줄 점 하나!", "내일 기대되는 일?",
 )
+THROW_MIN_SPEED = 1300.0          # 이보다 빠르게 휙 놓으면 던지기 (픽셀/초)
 HOLD_LAUNCH_MS = 5_000           # 캐릭터를 5초 꾹 누르면 위로 발사 (이스터에그)
 PET_REVERSALS, PET_WINDOW = 4, 1.5   # 1.5초 안에 마우스를 좌우로 4번 문지르면 쓰다듬기
 TAP_COUNT, TAP_WINDOW = 5, 2.5   # 2.5초 안에 5번 우다다 누르면 어지러워함
@@ -3762,6 +3763,89 @@ class RingMenu(QWidget):
             p.drawText(r, Qt.AlignmentFlag.AlignCenter.value, label)
 
 
+class ThrowWindow(QWidget):
+    """던지기: 놓은 속도로 날아가 화면 벽에 튕기다가 원래 자리로 돌아옴"""
+    FLY_S, BACK_S, G, BOUNCE, MAX_V = 2.6, 0.7, 2600.0, 0.72, 4200.0
+
+    def __init__(self, pm, start, vel, home, screen_geo, floor_geo, on_done):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput
+                         | Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.pm, self.on_done = pm, on_done
+        self.w, self.h = pm.width(), pm.height()
+        self.side = int(math.hypot(self.w, self.h)) + 6
+        self.resize(self.side, self.side)
+        self.x, self.y = float(start.x()), float(start.y())          # 그림 왼쪽 위 (화면 좌표)
+        cl = lambda v: max(-self.MAX_V, min(self.MAX_V, float(v)))
+        self.vx, self.vy = cl(vel[0]), cl(vel[1])
+        self.hx, self.hy = float(home.x()), float(home.y())
+        self.sg, self.fg = screen_geo, floor_geo
+        self.rot = 0.0
+        self.phase = "fly"
+        self.t0 = self.last = time.monotonic()
+        self.timer = QTimer(self)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start()
+        self._place()
+        self.show()
+
+    def _place(self):
+        self.move(int(self.x + self.w / 2 - self.side / 2), int(self.y + self.h / 2 - self.side / 2))
+        self.update()
+
+    def step(self, dt):
+        """한 칸 움직이기 (벽·천장·바닥에 튕김). 다 놀았으면 True"""
+        self.vy += self.G * dt
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+        left, right = self.sg.left(), self.sg.right() + 1 - self.w
+        top, bottom = self.sg.top(), self.fg.bottom() + 1 - self.h
+        if self.x < left:
+            self.x, self.vx = left, abs(self.vx) * self.BOUNCE
+        elif self.x > right:
+            self.x, self.vx = right, -abs(self.vx) * self.BOUNCE
+        if self.y < top:
+            self.y, self.vy = top, abs(self.vy) * self.BOUNCE
+        elif self.y > bottom:
+            self.y, self.vy = bottom, -abs(self.vy) * self.BOUNCE
+            self.vx *= 0.88                                  # 바닥에 닿으면 조금씩 느려짐
+        self.rot += self.vx * 0.3 * dt
+        return self.y >= bottom - 1 and abs(self.vy) < 140 and abs(self.vx) < 80
+
+    def _tick(self):
+        now = time.monotonic()
+        dt = min(0.05, now - self.last)
+        self.last = now
+        if self.phase == "fly":
+            if self.step(dt) or now - self.t0 > self.FLY_S:     # 다 튕겼으면 원래 자리로
+                self.phase, self.t1 = "back", now
+                self.fx, self.fy = self.x, self.y
+                self.rot0 = ((self.rot + 180) % 360) - 180
+        else:
+            k = min(1.0, (now - self.t1) / self.BACK_S)
+            e = k * k * (3 - 2 * k)
+            self.x = self.fx + (self.hx - self.fx) * e
+            self.y = self.fy + (self.hy - self.fy) * e - 120 * math.sin(math.pi * k)
+            self.rot = self.rot0 * (1 - e)
+            if k >= 1:
+                self.timer.stop()
+                self.close()
+                QTimer.singleShot(0, self.on_done)
+                return
+        self._place()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.translate(self.side / 2, self.side / 2)
+        p.rotate(self.rot)
+        p.drawPixmap(QRectF(-self.w / 2, -self.h / 2, self.w, self.h), self.pm, QRectF(self.pm.rect()))
+
+
 class RocketWindow(QWidget):
     """5초 꾹 누르기 이스터에그: 캐릭터가 모니터 끝까지 슝 올라갔다가 내려옴"""
 
@@ -6009,6 +6093,58 @@ class Gomrami(QWidget):
         elif s.uid and s.online:                      # 친구 캐릭터 → 그 친구 화면에서도 자기 캐릭터가 슝
             self.net.send_event(s.uid, "launch_you")
 
+    def _throw_velocity(self):
+        h = getattr(self, "_drag_hist", [])
+        if len(h) < 2 or time.monotonic() - h[-1][0] > 0.06:   # 멈췄다가 놓으면 그냥 옮기기
+            return None
+        (t0, p0), (t1, p1) = h[0], h[-1]
+        if t1 - t0 < 0.01:
+            return None
+        vx, vy = (p1.x() - p0.x()) / (t1 - t0), (p1.y() - p0.y()) / (t1 - t0)
+        return (vx, vy) if math.hypot(vx, vy) >= THROW_MIN_SPEED else None
+
+    def throw(self, s, start, vel, send=False):
+        """캐릭터를 던지면 화면 벽에 튕기다가 원래 자리로 돌아옴"""
+        if s.launching or s.slot.isNull() or self._fs_hidden:
+            return
+        dw, dh = s.draw_size()
+        pm = s.scaled.scaled(max(1, int(dw)), max(1, int(dh)), Qt.AspectRatioMode.IgnoreAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        if self.flipped:
+            pm = pm.transformed(QTransform().scale(1, -1))
+        ir = s.image_rect()
+        home = self.mapToGlobal(ir.topLeft().toPoint())
+        scr = QGuiApplication.screenAt(self.mapToGlobal(ir.center().toPoint())) or QGuiApplication.primaryScreen()
+        sg, fg = scr.geometry(), scr.availableGeometry()
+
+        def done(s=s):
+            s.launching = False
+            s.boing()
+            self.burst(s, ("💫", "✨"), 4)
+            self.update()
+
+        s.launching = True
+        self.update()
+        s._rocket = ThrowWindow(pm, start or home, vel, home, sg, fg, done)
+        self.sound(self.cfg.get("click_sound"))
+        if send and self.net and self.net.visible:      # 친구 화면에서도 날아감 (화면 크기에 맞춰)
+            txt = f"{vel[0] / max(1, sg.width()):.3f},{vel[1] / max(1, sg.height()):.3f}"
+            if s is self.me:
+                for uid, fs in self.friends.items():
+                    if fs.online:
+                        self.net.send_event(uid, "throw", txt)
+            elif s.uid and s.online:
+                self.net.send_event(s.uid, "throw_you", txt)
+
+    def _throw_from_text(self, s, text):
+        try:
+            fx, fy = (float(x) for x in str(text).split(",")[:2])
+        except ValueError:
+            return
+        scr = QGuiApplication.screenAt(self.mapToGlobal(s.image_rect().center().toPoint())) or QGuiApplication.primaryScreen()
+        sg = scr.geometry()
+        self.throw(s, None, (max(-3.0, min(3.0, fx)) * sg.width(), max(-3.0, min(3.0, fy)) * sg.height()))
+
     def launch(self, s):
         """캐릭터가 모니터 끝까지 슝 올라갔다가 내려옴"""
         if s.launching or s.slot.isNull() or self._fs_hidden:
@@ -6760,6 +6896,8 @@ class Gomrami(QWidget):
             return
         if e.button() == Qt.MouseButton.LeftButton:
             self._press = (s, e.globalPosition(), self.anchor["cx"])
+            self._press_off = self.cfg["offsets"].get(self.anchor["mode"])     # 던지면 원래 자리로 돌려놓기
+            self._drag_hist = []
             self._dragging = False
             self._launched = False
             s.press()
@@ -6780,6 +6918,8 @@ class Gomrami(QWidget):
                 QToolTip.hideText()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
             if self._dragging:
+                now = time.monotonic()                  # 던지기 속도 재기 (최근 0.12초)
+                self._drag_hist = [h for h in getattr(self, "_drag_hist", []) if now - h[0] < 0.12] + [(now, e.globalPosition())]
                 a = self.anchor
                 gx, _, gw, _ = a["g"]
                 half = self.cfg["size"] / 2
@@ -6822,6 +6962,16 @@ class Gomrami(QWidget):
         if self._dragging:
             self._dragging = False
             self.unsetCursor()
+            v = self._throw_velocity()
+            if v is not None:                          # 휙 던졌으면: 자리는 그대로 두고 캐릭터만 날아감
+                start = self.mapToGlobal(s.image_rect().topLeft().toPoint())
+                mode = self.anchor["mode"]
+                if self._press_off is None:
+                    self.cfg["offsets"].pop(mode, None)
+                else:
+                    self.cfg["offsets"][mode] = self._press_off
+                self.place()
+                self.throw(s, start, v, send=True)
             save_config(self.cfg)
             return
         s.release()
@@ -7705,6 +7855,12 @@ class Gomrami(QWidget):
                     elif ev == "launch":                               # 친구 캐릭터가 슝 발사
                         if self._fresh(m, 15000):
                             self.launch(s)
+                    elif ev == "throw":                                # 친구가 자기 캐릭터를 던짐
+                        if self._fresh(m, 15000):
+                            self._throw_from_text(s, m.get("text"))
+                    elif ev == "throw_you":                            # 친구가 내 캐릭터를 던짐
+                        if self._fresh(m, 15000):
+                            self._throw_from_text(self.me, m.get("text"))
                     elif ev == "launch_you":                           # 친구가 내 캐릭터를 꾹 눌러 발사
                         if self._fresh(m, 15000):
                             self.launch(self.me)

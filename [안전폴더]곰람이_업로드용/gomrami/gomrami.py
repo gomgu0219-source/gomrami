@@ -54,9 +54,10 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.48"
+APP_VERSION = "1.0.49"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
+UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
 UPDATE_REPO = "gomgu0219-source/gomrami"                  # 자동 업데이트할 GitHub 저장소 (예: "아이디/gomrami"). 비우면 업데이트 확인 안 함
 UPDATE_ASSET = "Gomrami.exe"      # 릴리스에 올라가는 exe 이름
 
@@ -105,12 +106,20 @@ NOTE_MAX = 40
 PAT_TEXT = "토닥토닥…"
 # 내가 정하는 대사 (내 캐릭터가 말함, 친구 화면에도 그대로). {이름} {일} {선물} 을 쓰면 바꿔 넣음
 LINE_DEFAULTS = {"welcome": "오랜만이야! 🥹", "kiss_emoji": "💋", "kiss_face": "😳", "kiss": "쪽! 💋",
-                 "pat": "토닥토닥… 💤", "gift": "냠냠! {선물}", "win": "이겼다! 🎉", "lose": "졌다… 😢", "draw": "비겼다!"}
-SHARED_LINES = ("kiss_face", "kiss", "pat", "gift", "win", "lose", "draw")
+                 "pat": "토닥토닥… 💤", "gift": "냠냠! {선물}", "win": "이겼다! 🎉", "lose": "졌다… 😢", "draw": "비겼다!",
+                 "hug": "꼬옥 🫂", "scare": "왁!", "scared": "으악! 😱", "snow": "차가워! 🥶", "pinch": "아야야! 😣",
+                 "hands": "헤헤 🤝", "yawn": "하아암~ 🥱", "clap": "짝짝짝! 👏"}
+SHARED_LINES = ("kiss_face", "kiss", "pat", "gift", "win", "lose", "draw",
+                "hug", "scare", "scared", "snow", "pinch", "hands", "yawn", "clap")
 LINE_FIELDS = (("welcome", "오랜만에 친구가 오면", 40), ("kiss_emoji", "뽀뽀 보낼 때 이모지", 12),
                ("kiss_face", "뽀뽀 받으면 표정", 12), ("kiss", "뽀뽀 받으면 대사", 30), ("pat", "토닥토닥 받으면", 30),
                ("gift", "선물 받으면", 30), ("win", "가위바위보 이기면", 30), ("lose", "가위바위보 지면", 30),
-               ("draw", "가위바위보 비기면", 30))
+               ("draw", "가위바위보 비기면", 30), ("hug", "안기면", 30), ("scare", "놀래킬 때", 30),
+               ("scared", "놀라면", 30), ("snow", "눈뭉치 맞으면", 30), ("pinch", "볼 꼬집히면", 30),
+               ("hands", "손잡으면", 30), ("yawn", "하품할 때", 30), ("clap", "박수칠 때", 30))
+REACTIONS = (("💋", "뽀뽀", "kiss"), ("🫂", "안아주기", "hug"), ("😱", "놀래키기", "scare"), ("❄️", "눈뭉치", "snow"),
+             ("🤏", "볼 꼬집기", "pinch"), ("🤝", "손잡기", "hands"), ("🥱", "하품 옮기기", "yawn"), ("👏", "박수", "clap"))
+HANDS_S = 8.0                     # 손잡기 시간 (초)
 LONG_AWAY_S = 2 * 24 * 3600       # 이만큼 못 보다가 친구가 오면 "오랜만이야!" 하고 반김
 QA_MAX = 60
 IMPORT_DIR = os.path.join(DATA_DIR, "_import_pending")   # 불러온 설정은 다시 켤 때 적용
@@ -2244,21 +2253,51 @@ class Updater(QObject):
         self.dl_busy = True
 
         def work():
+            dest = os.path.join(APP_DIR, f".{APP_ID}_update.exe")
+            tmp = dest + ".part"
+            err = ""
+            for attempt in range(3):                     # 끊기면 조금 쉬었다가 두 번 더
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_ID}/{APP_VERSION}",
+                                                               "Accept": "application/octet-stream"})
+                    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+                        shutil.copyfileobj(r, f, 1024 * 256)
+                    with open(tmp, "rb") as f:
+                        head = f.read(2)
+                    if os.path.getsize(tmp) < 1_000_000 or head != b"MZ":
+                        raise RuntimeError("받은 파일이 곰람이 프로그램이 아니에요")
+                    os.replace(tmp, dest)
+                    self.dl_busy = False
+                    self.downloaded.emit(dest)
+                    return
+                except PermissionError as e:
+                    err = f"폴더에 쓸 수 없음: {e}"
+                    break                                # 다시 해도 안 되니 그만
+                except Exception as e:
+                    err = str(e)
+                    log(f"업데이트 받기 실패 ({attempt + 1}/3): {e}")
+                    time.sleep(5 * (attempt + 1))
             try:
-                dest = os.path.join(APP_DIR, f".{APP_ID}_update.exe")
-                tmp = dest + ".part"
-                with self._get(url, timeout=60) as r, open(tmp, "wb") as f:
-                    shutil.copyfileobj(r, f)
-                if os.path.getsize(tmp) < 1_000_000:
-                    raise RuntimeError("받은 파일이 너무 작아요")
-                os.replace(tmp, dest)
-                self.dl_busy = False
-                self.downloaded.emit(dest)
-            except Exception as e:
-                self.dl_busy = False
-                log(f"업데이트 받기 실패: {e}")
-                self.failed.emit(str(e))
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            self.dl_busy = False
+            log(f"업데이트 받기 실패: {err}")
+            self.failed.emit(err)
         threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def folder_writable():
+        """곰람이 폴더에 파일을 만들 수 있는지 (Program Files 같은 곳이면 업데이트를 못 덮어씀)"""
+        test = os.path.join(APP_DIR, f".{APP_ID}_write_test")
+        try:
+            with open(test, "w") as f:
+                f.write("ok")
+            os.remove(test)
+            return True
+        except OSError:
+            return False
 
     @staticmethod
     def can_replace_self():
@@ -2609,6 +2648,25 @@ class Sprite(QObject):
                 e = math.sin(math.pi * k)
                 rot = -7 * e
                 up = -self.size * 0.04 * e
+            elif kind == "hug":           # 안아주기: 서로 쪽으로 다가가 꼭
+                e = math.sin(math.pi * k)
+                dx = d * self.size * 0.22 * e
+                up = self.size * 0.03 * e
+                rot = d * 8 * e
+            elif kind == "jump":          # 놀래키기 당함: 깜짝 펄쩍
+                up = self.size * 0.45 * math.sin(math.pi * k)
+                rot = 12 * math.sin(k * math.pi * 6) * (1 - k)
+            elif kind == "shiver":        # 눈 털어내기: 부르르
+                dx = self.size * 0.05 * math.sin(now * 70) * (1 - k)
+            elif kind == "cold":          # 눈 덮인 채 오들오들
+                dx = self.size * 0.012 * math.sin(now * 45)
+            elif kind == "sway":          # 손잡고 살랑살랑
+                rot = 6 * math.sin(now * 3.5)
+                up = self.size * 0.02 * abs(math.sin(now * 3.5))
+            elif kind == "yawn":          # 하품: 쭉 늘어지며 뒤로 젖힘
+                e = math.sin(math.pi * k)
+                up = self.size * 0.05 * e
+                rot = -5 * e
             elif kind == "hifive":        # 친구 쪽으로 폴짝 뛰며 기울기
                 e = math.sin(math.pi * max(0.0, k))
                 dx = d * self.size * 0.2 * e
@@ -2623,12 +2681,40 @@ class Sprite(QObject):
             up = -self.size * 0.02 * (0.5 + 0.5 * math.sin(ph * 2))
         return rot, dx, up
 
+    def motion_stretch(self):
+        """볼 꼬집기: 옆으로 쭉 늘어났다가 띠용 돌아옴 (0~1)"""
+        if not self.motion or self.motion[0] != "stretch":
+            return 0.0
+        _kind, t0, dur, _d = self.motion
+        k = (time.monotonic() - t0) / dur
+        if k >= 1:
+            return 0.0
+        return math.sin(math.pi * k) if k < 0.5 else math.cos((k - 0.5) * math.pi * 8) * (1 - k) * 2
+
+    def _paint_snow(self, p, x, y, w, h):
+        """눈뭉치 맞음: 하얀 눈이 덮여 있음"""
+        left = getattr(self, "snow_until", 0.0) - time.monotonic()
+        if left <= 0:
+            return
+        p.save()
+        p.setOpacity(0.88 * min(1.0, left / 0.3))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255))
+        for fx, fy, fr in ((0.3, 0.2, 0.3), (0.62, 0.16, 0.34), (0.46, 0.38, 0.38), (0.22, 0.55, 0.26),
+                           (0.74, 0.5, 0.3), (0.5, 0.7, 0.3)):
+            r = fr * min(w, h)
+            p.drawEllipse(QRectF(x + fx * w - r / 2, y + fy * h - r / 2, r, r))
+        p.restore()
+
     def paint(self, p):
         if self.launching:
             return
         dw, dh = self.draw_size()
         sq = max(-0.35, min(0.3, self.squash + self.w.breath(self)))
         w, h = dw * (1 + sq * 0.6), dh * (1 - sq)
+        st = self.motion_stretch()
+        if st:
+            w, h = w * (1 + 0.55 * st), h * (1 - 0.15 * st)
         cx = self.slot.center().x()
         src = QRectF(0, 0, self.scaled.width(), self.scaled.height())
         rot, dx, up = self.motion_offset()
@@ -2642,6 +2728,7 @@ class Sprite(QObject):
             p.translate(-w / 2, h)
             p.scale(1, -1)
             p.drawPixmap(QRectF(0, 0, w, h), self.scaled, src)
+            self._paint_snow(p, 0, 0, w, h)
             p.restore()
             dot_y = top + dh
         else:
@@ -2649,6 +2736,7 @@ class Sprite(QObject):
             p.translate(cx + dx, bottom - up)
             p.rotate(rot)
             p.drawPixmap(QRectF(-w / 2, -h, w, h), self.scaled, src)
+            self._paint_snow(p, -w / 2, -h, w, h)
             dot_y = bottom - dh
         p.restore()
         p.setOpacity(1.0)
@@ -3194,7 +3282,7 @@ class SettingsWindow(QWidget):
         self.upd_ck = QCheckBox("새 버전 자동으로 확인")
         chk = QPushButton("지금 확인")
         chk.setObjectName("light")
-        chk.clicked.connect(lambda: self.o.updater.check(manual=True))
+        chk.clicked.connect(lambda: (self.o.me.set_bubble("새 버전 확인 중…", 2500), self.o.updater.check(manual=True)))
         f.addRow(_row(self.upd_ck, "stretch", chk))
         f.addRow(_hint(f"지금 버전: {APP_VERSION}"))
         self.hotkey_ck = QCheckBox("단축키 쓰기")
@@ -4039,6 +4127,8 @@ class DexWindow(QDialog):
             row("✋", "쓰다듬기 (줌 · 받음)", f"{g('pet_out')} · {g('pet_in')}"),
             row("📣", "응원 (줌 · 받음)", f"{g('cheer_out')} · {g('cheer_in')}"),
             row("📌", "쪽지 (줌 · 받음)", f"{g('note_out')} · {g('note_in')}"),
+        ] + [row(emo, f"{name} (줌 · 받음)", f"{g(key + '_out')} · {g(key + '_in')}")
+             for emo, name, key in REACTIONS if key != "kiss"] + [
             row("🚶", "같이 산책", f"{g('walk')}번"),
             row("✊", "가위바위보 (승 · 패 · 무)", f"{g('rps_win')} · {g('rps_lose')} · {g('rps_draw')}"),
         ]
@@ -4827,6 +4917,7 @@ class Gomrami(QWidget):
         self._preview_sleep_until = 0.0   # 설정 창 '미리보기'로 잠깐 조는 중
         self._taps = {}                   # 캐릭터별 누른 시각들 (연타 확인, 내 곰람이는 "me")
         self._gift_sent = {}
+        self._hands = {}                  # 손잡기 중인 두 캐릭터
         self._rps_in, self._rps_out = {}, {}   # 가위바위보: 받은 신청 / 보낸 신청 (uid -> (낸 것, 시각))
         self._kb_count = 0                # 친구에게 보낼 키보드 친 횟수
         self._kb_timer = QTimer(self)
@@ -5353,11 +5444,117 @@ class Gomrami(QWidget):
                                                          for g in GIFTS], "선물 고르기"), on),
             ("✊", "가위바위보", lambda s=s: self._rps_menu(s), on),
             ("🚶", "같이 산책", lambda s=s: self.start_walk(s, send=True), on),
-            ("💋", "뽀뽀", lambda s=s: self.kiss(s), on),
             ("📌", "쪽지 붙이기", lambda s=s: self.send_note(s), on),
             ("👉", "콕 찌르기", lambda s=s: self._poke_from_menu(s), on),
+            ("💞", "반응", lambda s=s: self._react_menu(s), on),
         ]
         self._sub_ring(s, items, f"{s.name}랑 놀기")
+
+    def _react_menu(self, s):
+        items = [(emo, name, (lambda k=key, s=s: self.kiss(s) if k == "kiss" else self.react(s, k)), True)
+                 for emo, name, key in REACTIONS]
+        self._sub_ring(s, items, "반응")
+
+    # ---- 반응 (안아주기·놀래키기·눈뭉치·볼 꼬집기·손잡기·하품·박수): 친구 화면에도 같이
+    def react(self, s, kind):
+        if not (self.net and s.uid) or time.time() - self._gift_sent.get(kind + ":" + s.uid, 0) < 3:
+            return
+        self._gift_sent[kind + ":" + s.uid] = time.time()
+        self.net.send_event(s.uid, kind)
+        self.stat(s.uid, kind + "_out")
+        self.add_friendship(s.uid, 1)
+        self._react_anim(kind, self.me, s)
+
+    def _react_anim(self, kind, a, b):
+        """a가 b에게 반응. 대사는 말하는 캐릭터 주인이 정한 것"""
+        if a.slot.isNull() or b.slot.isNull():
+            return
+        d = 1 if b.image_rect().center().x() >= a.image_rect().center().x() else -1
+        if kind == "hug":
+            a.start_motion("hug", 1.3, d)
+            b.start_motion("hug", 1.3, -d)
+            self.show_emote(a, "🫂", 2.0)
+            self.burst(a, ("💞", "💗"), 3)
+            self.burst(b, ("💞", "💗"), 3)
+            b.set_bubble(self.line_of(b, "hug"), 2500, queue=True)
+        elif kind == "scare":
+            a.start_motion("hifive", 0.5, d)
+            a.set_bubble(self.line_of(a, "scare"), 1500, queue=True)
+
+            def jump():
+                b.start_motion("jump", 0.7)
+                self.show_emote(b, "😱", 2.0)
+                self.burst(b, ("💦", "💦", "❗"), 4)
+                b.set_bubble(self.line_of(b, "scared"), 2500, queue=True)
+            QTimer.singleShot(350, jump)
+        elif kind == "snow":
+            def hit():
+                b.snow_until = time.monotonic() + 1.4
+                b.start_motion("cold", 1.4)
+                self.burst(b, ("❄️",), 5)
+
+                def shake():
+                    b.start_motion("shiver", 0.8)
+                    self.burst(b, ("❄️", "💨"), 4)
+                    b.set_bubble(self.line_of(b, "snow"), 2500, queue=True)
+                QTimer.singleShot(1300, shake)
+            self._fly(a, b, "❄️", hit)
+        elif kind == "pinch":
+            self.show_emote(a, "🤏", 1.5)
+            QTimer.singleShot(250, lambda: b.start_motion("stretch", 0.9))
+            b.set_bubble(self.line_of(b, "pinch"), 2500, queue=True)
+        elif kind == "hands":
+            a.start_motion("sway", HANDS_S, d)
+            b.start_motion("sway", HANDS_S, -d)
+            self.show_emote(a, "🤝", 2.0)
+            b.set_bubble(self.line_of(b, "hands"), 2500, queue=True)
+            key = (id(a), id(b))
+            self._hands[key] = (a, b, time.monotonic() + HANDS_S)
+            self.update_mask()
+
+            def end(key=key):
+                self._hands.pop(key, None)
+                self.update_mask()
+                self.update()
+            QTimer.singleShot(int(HANDS_S * 1000) + 50, end)
+        elif kind == "yawn":
+            def yawn(x):
+                x.start_motion("yawn", 1.6)
+                self.show_emote(x, "🥱", 2.0)
+                x.set_bubble(self.line_of(x, "yawn"), 2500, queue=True)
+            yawn(a)
+            QTimer.singleShot(2200, lambda: yawn(b))
+        elif kind == "clap":
+            a.start_motion("happy", 1.2)
+            self.show_emote(a, "👏", 2.0)
+            self.burst(a, ("👏", "✨"), 4)
+            a.set_bubble(self.line_of(a, "clap"), 2500, queue=True)
+            b.start_motion("happy", 0.9)
+            self.burst(b, ("✨",), 3)
+
+    def _hands_band(self, a, b):
+        ra, rb = a.image_rect(), b.image_rect()
+        y = (ra.center().y() + rb.center().y()) / 2
+        x0, x1 = sorted((ra.center().x(), rb.center().x()))
+        sz = max(12.0, min(22.0, (a.size + b.size) * 0.1))
+        return QRectF(x0, y - sz, x1 - x0, sz * 2), sz
+
+    def _paint_hands(self, p):
+        if not self._hands:
+            return
+        pm = emoji_pixmap("💗")
+        if pm is None:
+            return
+        now = time.monotonic()
+        for a, b, until in list(self._hands.values()):
+            if now > until:
+                continue
+            band, sz = self._hands_band(a, b)
+            n = max(2, int(band.width() // (sz * 1.4)))
+            for i in range(1, n):
+                x = band.left() + band.width() * i / n
+                y = band.center().y() + math.sin(now * 4 + i) * sz * 0.25
+                p.drawPixmap(fit_rect(pm, QRectF(x - sz / 2, y - sz / 2, sz, sz)), pm, QRectF(pm.rect()))
 
     def _fly(self, a, b, emo, on_done=None):
         """a 캐릭터에서 b 캐릭터로 이모지가 포물선을 그리며 날아감"""
@@ -6740,6 +6937,9 @@ class Gomrami(QWidget):
         nr = self.note_rect()
         if nr is not None:
             reg = reg.united(QRegion(nr.toAlignedRect().adjusted(-4, -4, 4, 4)))
+        for a, b, _u in list(getattr(self, "_hands", {}).values()):    # 손잡기 하트 줄
+            band, _sz = self._hands_band(a, b)
+            reg = reg.united(QRegion(band.toAlignedRect().adjusted(-4, -6, 4, 6)))
         for s in self.sprites():
             pad = int(s.size * 0.12)
             reg = reg.united(QRegion(s.slot.toAlignedRect().adjusted(-pad, 0, pad, 0)))
@@ -6820,6 +7020,7 @@ class Gomrami(QWidget):
         self._paint_particles(p)
         self._paint_note(p)
         self._paint_dnd(p)
+        self._paint_hands(p)
         br = self.badge_rect()
         if br is not None:              # 안 읽은 메시지 수
             n = self.unread_total()
@@ -6859,6 +7060,11 @@ class Gomrami(QWidget):
                 if b.bubble_path is not None and b.bubble_path.contains(e.position()):
                     if b is self.me and self.alarm_active():
                         self.stop_alarm()
+                        return
+                    if b is self.me and (b.bubble_text or "").startswith(UPDATE_FAIL):      # 업데이트 실패 → 다운로드 페이지
+                        b.bubble_timer.stop()
+                        b.clear_bubble()
+                        QDesktopServices.openUrl(QUrl(f"https://github.com/{UPDATE_REPO}/releases/latest"))
                         return
                     if b is self.me and (b.bubble_text == UPDATE_BUBBLE or (b.bubble_text or "").startswith(UPDATE_READY)):
                         b.bubble_timer.stop()
@@ -7154,6 +7360,12 @@ class Gomrami(QWidget):
             if manual:
                 self.me.set_bubble(f"새 버전 {ver}이(가) 있어요", 3500)
             return
+        if not Updater.folder_writable():            # 덮어쓸 수 없는 폴더면 이유를 알려주고 받지 않음
+            if manual or not getattr(self, "_told_folder", False):
+                self._told_folder = True
+                self.me.set_bubble(f"{UPDATE_FAIL} 곰람이 폴더에 파일을 쓸 수 없어요.\n"
+                                   "곰람이를 바탕화면·문서 같은 폴더로 옮겨 주세요\n(누르면 다운로드 페이지 열기)", 20000)
+            return
         if manual:
             self._update_now = True
             self.me.set_bubble(f"새 버전 {ver} 받는 중… 곧 다시 켜져요", 0)
@@ -7167,10 +7379,13 @@ class Gomrami(QWidget):
 
     def _on_update_failed(self, msg):
         self._declined.clear()                      # 다음 확인 때 다시 받기
+        self._update_fails = getattr(self, "_update_fails", 0) + 1
         QTimer.singleShot(3 * 60 * 1000, self._auto_check_update)   # 3분 뒤 한 번 더
-        if getattr(self, "_update_now", False):
+        why = ("곰람이 폴더에 파일을 쓸 수 없어요.\n곰람이를 바탕화면·문서 같은 폴더로 옮겨 주세요"
+               if "쓸 수 없음" in msg else "인터넷이 불안정하거나 백신 프로그램이 막았을 수 있어요")
+        if getattr(self, "_update_now", False) or self._update_fails == 3:   # 직접 확인했거나 세 번째 실패면 알려줌
             self._update_now = False
-            self.me.set_bubble("업데이트를 받지 못했어요. 인터넷 연결을 확인해 주세요.", 3500)
+            self.me.set_bubble(f"{UPDATE_FAIL} {why}\n(누르면 다운로드 페이지 열기)", 15000)
 
     def _on_update_downloaded(self, path):
         self._update_path = path
@@ -7199,12 +7414,17 @@ class Gomrami(QWidget):
             QTimer.singleShot(60000, self._apply_update_when_idle)
             return
         path, self._update_path = self._update_path, None
-        self.cfg.pop("pending_update", None)
+        ver = self.cfg.pop("pending_update", None)
         save_config(self.cfg)
         try:
             Updater.replace_and_restart(path)
         except Exception as e:
             log(f"업데이트 적용 실패: {e}")
+            if ver:                                  # 다음에 켤 때 한 번 더 해 봄
+                self.cfg["pending_update"] = ver
+                save_config(self.cfg)
+            self.me.set_bubble(f"{UPDATE_FAIL} 프로그램을 바꾸지 못했어요.\n"
+                               "백신 프로그램이 막았을 수 있어요. 다음에 켤 때 다시 해 볼게요\n(누르면 다운로드 페이지 열기)", 15000)
             return
         self._quit()
 
@@ -7891,6 +8111,10 @@ class Gomrami(QWidget):
                         mine = (self._rps_out.pop(f, None) or ("", 0))[0]
                         if self._fresh(m, 60000) and len(parts) == 2 and parts[1] in RPS:
                             self._rps_result(s, mine if mine in RPS else parts[0], parts[1])
+                    elif ev in ("hug", "scare", "snow", "pinch", "hands", "yawn", "clap"):   # 친구의 반응
+                        if self._fresh(m, 15000):
+                            self._react_anim(ev, s, self.me)
+                            self.stat(f, ev + "_in")
                     elif ev == "kiss":                                 # 친구가 뽀뽀
                         if self._fresh(m, 15000):
                             self._kiss_anim(s, self.me, str(m.get("text") or "")[:12] or None)
@@ -8007,6 +8231,9 @@ def main():
                 return 0
         except Exception as e:
             log(f"받아 둔 업데이트 적용 실패: {e}")
+            if os.path.exists(path):                      # 이번엔 지금 버전으로 켜고, 다음에 다시 해 봄
+                cfg["pending_update"] = pend
+                save_config(cfg)
     preload_sound(cfg.get("chime_sound"))
     preload_sound(cfg.get("click_sound"))
     preload_sound(cfg.get("friend_click_sound"))

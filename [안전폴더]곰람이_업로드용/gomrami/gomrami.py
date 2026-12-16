@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.49"
+APP_VERSION = "1.0.50"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -73,6 +73,7 @@ else:
     DATA_DIR = APP_DIR
 
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+CONFIG_BAK = os.path.join(DATA_DIR, "config.backup.json")   # 설정 백업 (설정 파일이 깨지면 여기서 되살림)
 ASSET_DIR = os.path.join(DATA_DIR, "assets")
 LOG_PATH = os.path.join(DATA_DIR, "gomrami.log")
 LOCK_PATH = os.path.join(DATA_DIR, "gomrami.lock")
@@ -85,7 +86,8 @@ AVATAR_SIDE = 128
 PRESET_DIR = os.path.join(DATA_DIR, "presets")       # 저장해 둔 캐릭터 (그림·소리·설정 묶음)
 PRESET_FILE_KEYS = ("image", "chime_sound", "click_sound", "message_sound", "send_msg_sound", "friend_click_sound")
 PRESET_VALUE_KEYS = ("size", "chime_text", "chime_count", "volume", "click_emoji", "breathe", "type_bounce", "poke_text",
-                     "fur", "fur_color")
+                     "fur", "fur_color", "status", "greet_text", "hifive_text", "cheer_text", "pet_mood", "pet_text",
+                     "dizzy_text", "lines")
 MSG_MAX = 150
 IMG_B64_MAX = 380_000      # 한 번에 보낼 수 있는 그림 크기 (base64 글자 수)
 CHAT_IMG_SIDE = 640        # 보내는 사진의 긴 쪽 최대(px)
@@ -234,16 +236,36 @@ def resolve_path(p):
     return p if os.path.isabs(p) else os.path.join(DATA_DIR, p)
 
 
+def _read_json_dict(path):
+    with open(path, "r", encoding="utf-8") as f:
+        d = json.load(f)
+    if not isinstance(d, dict):
+        raise ValueError("설정 형식이 아님")
+    return d
+
+
 def load_config():
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     data = None
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            cfg.update(data)
-    except Exception:
-        pass
+    for path in (CONFIG_PATH, CONFIG_BAK):
+        if not os.path.exists(path):
+            continue
+        try:
+            data = _read_json_dict(path)
+        except Exception as e:
+            data = None
+            log(f"설정 파일을 못 읽음 ({os.path.basename(path)}): {e}")
+            if path == CONFIG_PATH:              # 깨진 파일은 지우지 않고 따로 남겨 둠
+                try:
+                    shutil.copyfile(path, os.path.join(DATA_DIR, f"config.broken_{int(time.time())}.json"))
+                except OSError:
+                    pass
+            continue
+        if path == CONFIG_BAK:
+            log("설정 파일이 깨져 있어서 백업에서 되살렸어요")
+        break
+    if data:
+        cfg.update(data)
     if not (isinstance(data, dict) and "pet_mood" in data) and cfg.get("pet_text") == PET_DEFAULT["angry"]:
         cfg["pet_text"] = PET_DEFAULT["love"]       # 예전 기본(화냄) 문구 → 새 기본(좋아함)
     if cfg.get("pet_mood") not in PET_DEFAULT:
@@ -279,13 +301,35 @@ def load_config():
     return cfg
 
 
+def _write_text_safely(path, text):
+    """디스크에 확실히 쓴 다음 바꿔치기 (컴퓨터가 갑자기 꺼져도 빈 파일이 되지 않게)"""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+_cfg_saved = {"text": None, "bak": 0.0}
+
+
 def save_config(cfg):
     try:
+        text = json.dumps(cfg, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log(f"설정 저장 실패: {e}")
+        return
+    if text == _cfg_saved["text"]:              # 바뀐 게 없으면 다시 쓰지 않음
+        return
+    try:
         os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = CONFIG_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CONFIG_PATH)
+        _write_text_safely(CONFIG_PATH, text)
+        _cfg_saved["text"] = text
+        now = time.monotonic()
+        if now - _cfg_saved["bak"] > 300 or not os.path.exists(CONFIG_BAK):   # 백업은 5분에 한 번
+            _write_text_safely(CONFIG_BAK, text)
+            _cfg_saved["bak"] = now
     except Exception as e:
         log(f"설정 저장 실패: {e}")
 
@@ -2987,7 +3031,7 @@ class SettingsWindow(QWidget):
         ps = QPushButton("지금 캐릭터 저장…")
         ps.clicked.connect(self._save_preset)
         f.addRow("", _row(ps, "stretch"))
-        f.addRow("", _hint("그림·소리·알림 횟수·음량·말투·이모지 같은 지금 설정을 통째로 저장해 두고 다시 불러올 수 있어요."))
+        f.addRow("", _hint("그림·소리·알림 횟수·음량·이모지·말풍선 문구·놀기 대사 같은 지금 설정을 통째로 저장해 두고 다시 불러올 수 있어요."))
         self._section(f, "화면 위치")
         self.screen_cb = QComboBox()
         f.addRow("표시할 모니터", self.screen_cb)
@@ -3562,6 +3606,14 @@ class SettingsWindow(QWidget):
             o.net.set_sounds(*o.my_sounds_payload())
             o.net.set_emoji(o.cfg.get("click_emoji", ""))
             o.net.set_fur(o.my_fur())
+            c = o.cfg
+            o.net.set_texts(c.get("greet_text") or "왔다!", c.get("hifive_text") or "하이파이브!",
+                            c.get("pet_text") or PET_DEFAULT.get(c.get("pet_mood"), PET_DEFAULT["love"]),
+                            c.get("pet_mood", "love"), c.get("dizzy_text") or "어지러워…")
+            o.net.set_status(c.get("status") or "")
+            o.share_lines()
+        o.me.status = o.cfg.get("status") or ""
+        o.place()
         self.reload()
         self._fill_presets(name)
         o.me.set_bubble(f"'{name}' 불러왔어요!", 2500)

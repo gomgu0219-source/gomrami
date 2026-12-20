@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.51"
+APP_VERSION = "1.0.52"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -135,7 +135,15 @@ EVENT_FIELDS = (("ev_xmas", "크리스마스 인사", 40), ("ev_yearend", "연�
                 ("ev_open", "선물 상자 열 때", 30))
 LINE_DEFAULTS.update({"ev_xmas": "메리 크리스마스! 🎄", "ev_yearend": "올 한 해 고마웠어요! ✨",
                       "ev_newyear": "새해 복 많이 받으세요! 🎉", "ev_seol": "새해 복 많이 받으세요! 🙇",
-                      "ev_chuseok": "풍성한 한가위 보내요! 🌕", "ev_open": "와! 선물이다 🎁"})
+                      "ev_chuseok": "풍성한 한가위 보내요! 🌕", "ev_open": "와! {선물} 고마워!"})
+GIFT_ITEMS = {                    # 명절 선물로 고를 수 있는 물건
+    "xmas": ("🧸", "🍪", "🧦", "🧣", "☕", "🍰", "⛄", "🕯️"),
+    "newyear": ("🍾", "🎈", "🍰", "🎆", "🌅", "🍀", "🧁", "🎀"),
+    "seol": ("🧧", "🪙", "🍊", "🪁", "🍵", "🥣", "🍡", "🍀"),
+    "chuseok": ("🍐", "🍎", "🍇", "🌰", "🍯", "🍡", "🥩", "🍶"),
+}
+GIFT_ITEM_SET = {i for v in GIFT_ITEMS.values() for i in v}
+GIFT_LOG_MAX = 300
 CONFETTI_COLORS = ("#e53935", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#fb8c00")
 
 
@@ -3385,7 +3393,8 @@ class SettingsWindow(QWidget):
             self.line_edits[key] = ed
             f.addRow(label, _row(ed, self._emoji_btn(ed)))
         f.addRow("", _hint("크리스마스 12/20~26 · 연말·새해 12/27~1/3 · 설날·추석은 전날~다음날.\n"
-                           "인사는 그날 처음 켤 때 내 캐릭터가 해요. 선물 상자는 친구 우클릭 → 🎮 놀기에서 보내요."))
+                           "인사는 그날 처음 켤 때 내 캐릭터가 해요. 선물 상자는 친구 우클릭 → 🎮 놀기에서 보내요.\n"
+                           "선물 상자 열 때: {선물} → 받은 물건, {이름} → 보낸 친구 이름"))
         f = self._tab("🧸  친구별 설정", "friend_each")
         self.friend_cb = QComboBox()
         self.friend_cb.currentIndexChanged.connect(self._friend_changed)
@@ -4260,6 +4269,57 @@ class QaLogWindow(QDialog):
                          f'<table cellspacing="0">{"".join(lines)}</table><hr>')
         if not parts:
             parts.append('<p style="color:#9a8f82;">아직 모인 질문이 없어요.<br>내 캐릭터 우클릭 → ❓ 오늘의 질문 → ✏️ 대답하기</p>')
+        tb = QTextBrowser()
+        tb.setHtml("".join(parts))
+        lay = QVBoxLayout(self)
+        lay.addWidget(tb)
+        close = QPushButton("닫기")
+        close.clicked.connect(self.accept)
+        lay.addWidget(close)
+
+
+class GiftLogWindow(QDialog):
+    """명절 선물 기록 (보낸 것·받은 것, 최근 것부터)"""
+
+    def __init__(self, owner):
+        super().__init__(None)
+        self.setWindowTitle("🎁 선물 기록")
+        self.resize(420, 560)
+        self.setStyleSheet("QDialog { background: #f4f1ec; } QTextBrowser { background: #ffffff; border: 1px solid #ddd6cc;"
+                           " border-radius: 10px; padding: 8px; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; }")
+        o = owner
+        e = html_escape
+        parts = []
+        for it in reversed(o.cfg.get("gift_log") or []):
+            if not isinstance(it, dict):
+                continue
+            ev = EVENTS.get(it.get("kind")) or EVENTS["xmas"]
+            fs = o.friends.get(it.get("uid"))
+            nm = fs.name if fs is not None else str(it.get("name") or "친구")
+            try:
+                when = datetime.datetime.fromtimestamp(float(it.get("t") or 0)).strftime("%Y-%m-%d %H:%M")
+            except (TypeError, ValueError, OverflowError, OSError):
+                when = ""
+            out = it.get("dir") == "out"
+            who = f"→ <b>{e(nm)}</b>에게 보냄" if out else f"← <b>{e(nm)}</b>에게 받음"
+            item = e(str(it.get("item") or ev["gift"]))
+            msg = str(it.get("msg") or "")
+            if it.get("opened"):
+                stt = "<span style='color:#4a9a5b;'>열어봤어요 ✅</span>"
+            elif out:
+                stt = "<span style='color:#b5aa9c;'>아직 안 열었어요</span>"
+            else:
+                stt = "<span style='color:#d0703a;'>아직 안 열었어요 (내 캐릭터 옆 상자를 눌러요)</span>"
+            shown_item = item if (out or it.get("opened")) else "🎁"     # 받은 건 열기 전엔 비밀
+            shown_msg = msg if (out or it.get("opened")) else ""
+            parts.append(f'<p style="color:#a39888; font-size:9pt; margin-bottom:2px;">{e(when)} · {ev["burst"][0]} {e(ev["name"])}</p>'
+                         f'<p style="font-size:11pt; margin:0;">{who} &nbsp;<span style="font-size:15pt;">{shown_item}</span></p>'
+                         + (f'<p style="margin:2px 0 0 0;">“{e(shown_msg)}”</p>' if shown_msg else "")
+                         + f'<p style="font-size:9pt; margin-top:2px;">{stt}</p><hr>')
+        if not parts:
+            parts.append('<p style="color:#9a8f82;">아직 주고받은 명절 선물이 없어요.<br>'
+                         '명절 이벤트 기간에 친구 우클릭 → 🎮 놀기 → 선물</p>')
+        parts.append('<p style="color:#b5aa9c; font-size:8pt;">보낸 선물을 친구가 열었는지는 친구도 1.0.52 이상이어야 보여요.</p>')
         tb = QTextBrowser()
         tb.setHtml("".join(parts))
         lay = QVBoxLayout(self)
@@ -5734,26 +5794,56 @@ class Gomrami(QWidget):
             p.drawText(cr, Qt.AlignmentFlag.AlignCenter.value, "9+" if len(boxes) > 9 else str(len(boxes)))
 
     def send_event_gift(self, s):
+        """명절 선물: 물건 고르기 → 쪽지 쓰기"""
+        ev = self.event
+        if not (ev and self.net and s.uid):
+            return
+        items = [(i, "", (lambda i=i, s=s: self._send_event_gift_item(s, i)), True) for i in GIFT_ITEMS[ev]]
+        self._sub_ring(s, items, "선물 고르기")
+
+    def _send_event_gift_item(self, s, item):
         ev = self.event
         if not (ev and self.net and s.uid) or time.time() - self._gift_sent.get("ev:" + s.uid, 0) < 5:
             return
-        text, ok = QInputDialog.getText(self, APP_NAME, f"{s.name}에게 보낼 선물 쪽지 (40자까지, 비워도 돼요)",
+        text, ok = QInputDialog.getText(self, APP_NAME, f"{item} 와 같이 보낼 쪽지 (40자까지, 비워도 돼요)",
                                         QLineEdit.EchoMode.Normal, self.event_line())
         if not ok or self.event != ev:
             return
         self._gift_sent["ev:" + s.uid] = time.time()
-        msg = " ".join(text.split())[:40]
-        self.net.send_event(s.uid, "evgift", f"{ev}|{msg}")
+        msg = " ".join(text.replace("|", "/").split())[:40]
+        gid = "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(6))
+        self.net.send_event(s.uid, "evgift", f"{ev}|{item}|{gid}|{msg}")
+        self.log_gift({"dir": "out", "uid": s.uid, "name": s.name, "kind": ev, "item": item, "msg": msg,
+                       "gid": gid, "t": time.time(), "opened": False})
         self.stat(s.uid, "evgift_out")
         self.add_friendship(s.uid, 3)
         self._fly(self.me, s, EVENTS[ev]["gift"], lambda: self.burst(s, ("✨", "💕"), 3))
 
-    def _receive_box(self, uid, s, kind, msg, ts):
+    def log_gift(self, entry):
+        log = self.cfg.setdefault("gift_log", [])
+        if not isinstance(log, list):
+            log = self.cfg["gift_log"] = []
+        log.append(entry)
+        del log[:-GIFT_LOG_MAX]
+        save_config(self.cfg)
+
+    def _find_gift_log(self, direction, uid, gid="", ts=None):
+        for it in reversed(self.cfg.get("gift_log") or []):
+            if isinstance(it, dict) and it.get("dir") == direction and it.get("uid") == uid \
+                    and ((gid and it.get("gid") == gid) or (not gid and ts is not None and it.get("ts") == ts)):
+                return it
+        return None
+
+    def show_gift_log(self):
+        GiftLogWindow(self).exec()
+
+    def _receive_box(self, uid, s, kind, item, gid, msg, ts):
         boxes = self.cfg.setdefault("gift_boxes", [])
         if any(b.get("from") == uid and b.get("ts") == ts for b in boxes) or len(boxes) >= 30:
             return
-        boxes.append({"from": uid, "kind": kind, "msg": msg, "ts": ts})
-        save_config(self.cfg)
+        boxes.append({"from": uid, "kind": kind, "item": item, "gid": gid, "msg": msg, "ts": ts})
+        self.log_gift({"dir": "in", "uid": uid, "name": s.name, "kind": kind, "item": item, "msg": msg,
+                       "gid": gid, "ts": ts, "t": ts / 1000, "opened": False})
         self.stat(uid, "evgift_in")
         self.add_friendship(uid, 3)
 
@@ -5765,19 +5855,40 @@ class Gomrami(QWidget):
         else:
             arrived()
 
+    def _gift_opened(self, uid, gid):
+        """내가 보낸 선물을 친구가 열었음"""
+        it = self._find_gift_log("out", uid, gid)
+        if it is not None and not it.get("opened"):
+            it["opened"] = True
+            save_config(self.cfg)
+
     def open_box(self):
         boxes = self.cfg.get("gift_boxes") or []
         if not boxes:
             return
         b = boxes.pop(0)
-        save_config(self.cfg)
         kind = b.get("kind") if b.get("kind") in EVENTS else "xmas"
+        item = b.get("item") if b.get("item") in GIFT_ITEM_SET else ""
+        uid, gid = b.get("from"), str(b.get("gid") or "")
+        s = self.friends.get(uid)
+        it = self._find_gift_log("in", uid, gid, b.get("ts"))
+        if it is None:                            # 기록이 생기기 전에 받은 상자
+            self.log_gift({"dir": "in", "uid": uid, "name": s.name if s is not None else "친구", "kind": kind,
+                           "item": item, "msg": str(b.get("msg") or ""), "gid": gid, "ts": b.get("ts"),
+                           "t": (b.get("ts") or 0) / 1000, "opened": True})
+        else:
+            it["opened"] = True
+        save_config(self.cfg)
+        if gid and self.net and uid:              # 보낸 친구 기록에 '열어봄' 표시
+            self.net.send_event(uid, "evgift_open", gid)
         self.me.start_motion("happy", 1.0)
         self.burst(self.me, EVENTS[kind]["burst"], 6)
-        self.me.set_bubble(nl(self.my_line("ev_open")), 3000, queue=True)
+        if item:
+            self.show_emote(self.me, item, 3.0)
+        self.me.set_bubble(self.line_of(self.me, "ev_open", 선물=item or EVENTS[kind]["gift"],
+                                        이름=s.name if s is not None else ""), 3000, queue=True)
         msg = str(b.get("msg") or "").strip()
         if msg:                                   # 쪽지는 보낸 친구 캐릭터가 말함 (안 보이면 내 캐릭터 위에)
-            s = self.friends.get(b.get("from"))
             (s if s is not None and not s.slot.isNull() else self.me).set_bubble(nl(msg), 6000, queue=True)
         self.update_mask()
         self.update()
@@ -7662,6 +7773,7 @@ class Gomrami(QWidget):
                 ("💬", "대화", self._chat_pick, bool(self.friends)),
                 ("😀", "감정표현", lambda: self._emote_menu(self.me), True),
                 ("❓", "오늘의 질문", self._qa_menu, bool(self.net)),
+                ("🎁", "선물 기록", self.show_gift_log, True),
                 ("🔔" if self.dnd_on() else "🔕", "방해금지 끄기" if self.dnd_on() else "방해금지", self._dnd_menu, True),
                 ("🔥", "집중 그만" if left > 0 else "집중 시작", (lambda: self.stop_focus()) if left > 0 else self.start_focus, True),
                 ("➕", "더보기", lambda: self._show_list_menu(s), True),
@@ -8539,11 +8651,21 @@ class Gomrami(QWidget):
                         if self._fresh(m, 60000) and len(parts) == 2 and parts[1] in RPS:
                             self._rps_result(s, mine if mine in RPS else parts[0], parts[1])
                     elif ev == "evgift":                               # 명절 선물 상자 (꺼져 있을 때 온 것도 받음)
-                        kind, _sep, gmsg = str(m.get("text") or "").partition("|")
+                        raw = str(m.get("text") or "")
+                        parts = raw.split("|", 3)
+                        if len(parts) == 4 and parts[1] in GIFT_ITEM_SET and re.fullmatch(r"[a-z0-9]{6}", parts[2]):
+                            kind, gitem, gid, gmsg = parts
+                        else:                                          # 1.0.51 (물건 없이 쪽지만)
+                            kind, _sep, gmsg = raw.partition("|")
+                            gitem, gid = "", ""
                         ts = m.get("ts")
                         if kind in EVENTS and isinstance(ts, (int, float)) and self.net \
                                 and self.net._now_server_ms() - ts < 14 * 86400000:
-                            self._receive_box(f, s, kind, gmsg.strip()[:40], ts)
+                            self._receive_box(f, s, kind, gitem, gid, gmsg.strip()[:40], ts)
+                    elif ev == "evgift_open":                          # 내가 보낸 명절 선물을 친구가 열었음
+                        gid = str(m.get("text") or "")
+                        if re.fullmatch(r"[a-z0-9]{6}", gid):
+                            self._gift_opened(f, gid)
                     elif ev in ("hug", "scare", "snow", "pinch", "hands", "yawn", "clap"):   # 친구의 반응
                         if self._fresh(m, 15000):
                             self._react_anim(ev, s, self.me)

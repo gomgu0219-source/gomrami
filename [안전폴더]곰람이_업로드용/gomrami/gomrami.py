@@ -54,7 +54,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.50"
+APP_VERSION = "1.0.51"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -122,6 +122,37 @@ LINE_FIELDS = (("welcome", "오랜만에 친구가 오면", 40), ("kiss_emoji", 
 REACTIONS = (("💋", "뽀뽀", "kiss"), ("🫂", "안아주기", "hug"), ("😱", "놀래키기", "scare"), ("❄️", "눈뭉치", "snow"),
              ("🤏", "볼 꼬집기", "pinch"), ("🤝", "손잡기", "hands"), ("🥱", "하품 옮기기", "yawn"), ("👏", "박수", "clap"))
 HANDS_S = 8.0                     # 손잡기 시간 (초)
+# 명절 이벤트. 설날·추석 당일 양력 날짜 (한국천문연구원 음력 자료, 2029년부터는 자료가 나오면 추가)
+LUNAR_HOLIDAYS = {2027: ("02-07", "09-15"), 2028: ("01-27", "10-03")}
+EVENTS = {
+    "xmas": {"name": "크리스마스", "hat": "santa", "fall": "snow", "badge": "", "gift": "🎁", "burst": ("🎄", "⭐", "❄️")},
+    "newyear": {"name": "연말·새해", "hat": "party", "fall": "confetti", "badge": "", "gift": "🎁", "burst": ("🎉", "🎊", "✨")},
+    "seol": {"name": "설날", "hat": "", "fall": "snow", "badge": "🧧", "gift": "🧧", "burst": ("🧧", "🪙", "✨")},
+    "chuseok": {"name": "추석", "hat": "", "fall": "leaf", "badge": "🌕", "gift": "🎁", "burst": ("🌕", "🍂", "✨")},
+}
+EVENT_FIELDS = (("ev_xmas", "크리스마스 인사", 40), ("ev_yearend", "연말 인사 (12/27~31)", 40),
+                ("ev_newyear", "새해 인사 (1/1~3)", 40), ("ev_seol", "설날 인사", 40), ("ev_chuseok", "추석 인사", 40),
+                ("ev_open", "선물 상자 열 때", 30))
+LINE_DEFAULTS.update({"ev_xmas": "메리 크리스마스! 🎄", "ev_yearend": "올 한 해 고마웠어요! ✨",
+                      "ev_newyear": "새해 복 많이 받으세요! 🎉", "ev_seol": "새해 복 많이 받으세요! 🙇",
+                      "ev_chuseok": "풍성한 한가위 보내요! 🌕", "ev_open": "와! 선물이다 🎁"})
+CONFETTI_COLORS = ("#e53935", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#fb8c00")
+
+
+def current_event(d=None):
+    """오늘 하는 명절 이벤트 (없으면 None)"""
+    d = d or datetime.date.today()
+    md = (d.month, d.day)
+    if (12, 20) <= md <= (12, 26):
+        return "xmas"
+    if md >= (12, 27) or md <= (1, 3):
+        return "newyear"
+    for key, mmdd in zip(("seol", "chuseok"), LUNAR_HOLIDAYS.get(d.year, ())):
+        day = datetime.date(d.year, int(mmdd[:2]), int(mmdd[3:]))
+        if abs((d - day).days) <= 1:                 # 전날·당일·다음날
+            return key
+    return None
+
 LONG_AWAY_S = 2 * 24 * 3600       # 이만큼 못 보다가 친구가 오면 "오랜만이야!" 하고 반김
 QA_MAX = 60
 IMPORT_DIR = os.path.join(DATA_DIR, "_import_pending")   # 불러온 설정은 다시 켤 때 적용
@@ -193,6 +224,8 @@ DEFAULT_CONFIG = {
     "dizzy_text": "어지러워…",          # 우다다 연타했을 때 말풍선
     "wake_minutes": 10,               # 졸 때 눌러서 깨우면 깨어 있는 시간(분)
     "birthday": "",                   # 내 생일 "MM-DD" (친구에게도 보임)
+    "events": True,                   # 명절 이벤트 (모자·장식·눈·인사)
+    "gift_boxes": [],                 # 친구가 보낸 명절 선물 상자 (아직 안 연 것)
     "focus_minutes": 25,              # 집중 타이머 길이(분)
     "cheer_text": "화이팅!",           # 친구에게 보내는 응원 문구
     "pet_self_text": "헤헤 💕",         # 내 캐릭터를 쓰다듬을 때 말풍선
@@ -289,6 +322,8 @@ def load_config():
         cfg["weather_hover"] = WEATHER_HOVER_DEFAULT
     if not isinstance(cfg.get("friend_prefs"), dict):
         cfg["friend_prefs"] = {}
+    if not isinstance(cfg.get("gift_boxes"), list):
+        cfg["gift_boxes"] = []
     if cfg.get("chime_count") not in [v for _, v in CHIME_COUNTS]:
         cfg["chime_count"] = 0
     if cfg.get("type_bounce") not in [v for _, v in TYPE_BOUNCES]:
@@ -2750,6 +2785,81 @@ class Sprite(QObject):
             p.drawEllipse(QRectF(x + fx * w - r / 2, y + fy * h - r / 2, r, r))
         p.restore()
 
+    def _head_box(self):
+        """그림에서 실제로 보이는 머리 꼭대기 (투명한 여백 빼고) → (위 비율, 가운데 x 비율, 폭 비율)"""
+        img_w, img_h = self.scaled.width(), self.scaled.height()
+        key = (img_w, img_h)
+        now = time.monotonic()
+        if getattr(self, "_head_key", None) == key and now - getattr(self, "_head_t", 0.0) < 5:
+            return self._head
+        res = (0.0, 0.5, 1.0)
+        img = self.scaled.toImage()
+        if img_w > 0 and img_h > 0 and img.hasAlphaChannel():
+            step = max(1, min(img_w, img_h) // 60)
+            top = None
+            for yy in range(0, img_h, step):
+                if any(img.pixelColor(xx, yy).alpha() > 60 for xx in range(0, img_w, step)):
+                    top = yy
+                    break
+            if top is not None:
+                xs = [xx for yy in range(top, min(img_h, top + max(step, img_h // 4)), step)
+                      for xx in range(0, img_w, step) if img.pixelColor(xx, yy).alpha() > 60]
+                res = (top / img_h, (min(xs) + max(xs)) / 2 / img_w, max(0.3, (max(xs) - min(xs) + step) / img_w))
+        self._head_key, self._head_t, self._head = key, now, res
+        return res
+
+    def _paint_hat(self, p, x, y, w, h):
+        """명절 이벤트 모자 (그림 왼쪽 위가 x, y. 머리 위쪽은 -y 방향)"""
+        kind = self.w.event_hat()
+        if not kind:
+            return
+        ht, hx, hw = self._head_box()
+        s = min(w, h) * max(0.55, min(1.0, hw))
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(x + hx * w + s * 0.06, y + ht * h + s * 0.08)
+        p.rotate(10)
+        lw = max(1.0, s * 0.014)
+        if kind == "santa":                       # 산타 모자
+            bw = s * 0.62
+            cone = QPainterPath(QPointF(-bw * 0.42, 0))
+            cone.quadTo(QPointF(-bw * 0.1, -s * 0.5), QPointF(s * 0.32, -s * 0.34))
+            cone.quadTo(QPointF(s * 0.12, -s * 0.2), QPointF(bw * 0.42, 0))
+            cone.closeSubpath()
+            p.setPen(QPen(QColor(120, 10, 10), lw))
+            p.setBrush(QColor("#d32f2f"))
+            p.drawPath(cone)
+            p.setPen(QPen(QColor(205, 205, 205), lw))
+            p.setBrush(QColor(255, 255, 255))
+            p.drawRoundedRect(QRectF(-bw / 2, -s * 0.07, bw, s * 0.14), s * 0.07, s * 0.07)
+            r = s * 0.085
+            p.drawEllipse(QRectF(s * 0.32 - r, -s * 0.34 - r, 2 * r, 2 * r))
+        else:                                     # 고깔모자
+            bw = s * 0.42
+            tip = QPointF(s * 0.02, -s * 0.5)
+            cone = QPainterPath(QPointF(-bw / 2, 0))
+            cone.lineTo(tip)
+            cone.lineTo(QPointF(bw / 2, 0))
+            cone.quadTo(QPointF(0, s * 0.07), QPointF(-bw / 2, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#7e57c2"))
+            p.drawPath(cone)
+            p.save()
+            p.setClipPath(cone)
+            p.setPen(QPen(QColor("#ffd54f"), s * 0.06))
+            for i in range(-4, 5):
+                yy = -s * 0.25 + i * s * 0.13
+                p.drawLine(QPointF(-s * 0.4, yy + s * 0.12), QPointF(s * 0.4, yy - s * 0.12))
+            p.restore()
+            p.setPen(QPen(QColor(70, 40, 120), lw))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(cone)
+            r = s * 0.065
+            p.setPen(QPen(QColor(200, 140, 0), lw))
+            p.setBrush(QColor("#ffca28"))
+            p.drawEllipse(QRectF(tip.x() - r, tip.y() - r, 2 * r, 2 * r))
+        p.restore()
+
     def paint(self, p):
         if self.launching:
             return
@@ -2773,6 +2883,7 @@ class Sprite(QObject):
             p.scale(1, -1)
             p.drawPixmap(QRectF(0, 0, w, h), self.scaled, src)
             self._paint_snow(p, 0, 0, w, h)
+            self._paint_hat(p, 0, 0, w, h)
             p.restore()
             dot_y = top + dh
         else:
@@ -2781,6 +2892,7 @@ class Sprite(QObject):
             p.rotate(rot)
             p.drawPixmap(QRectF(-w / 2, -h, w, h), self.scaled, src)
             self._paint_snow(p, -w / 2, -h, w, h)
+            self._paint_hat(p, -w / 2, -h, w, h)
             dot_y = bottom - dh
         p.restore()
         p.setOpacity(1.0)
@@ -3264,6 +3376,16 @@ class SettingsWindow(QWidget):
             f.addRow(label, _row(ed, self._emoji_btn(ed)))
         f.addRow("", _hint("내 캐릭터가 하는 말이에요. 친구 화면에도 그대로 떠요. '/'는 줄바꿈.\n"
                            "{이름} → 친구 이름, {일} → 못 본 날 수 (오랜만), {선물} → 받은 선물 이모지"))
+        self._section(f, "명절 이벤트")
+        self.event_ck = QCheckBox("명절 이벤트 켜기 (모자·장식·눈·인사)")
+        f.addRow("", self.event_ck)
+        for key, label, mx in EVENT_FIELDS:
+            ed = QLineEdit()
+            ed.setMaxLength(mx)
+            self.line_edits[key] = ed
+            f.addRow(label, _row(ed, self._emoji_btn(ed)))
+        f.addRow("", _hint("크리스마스 12/20~26 · 연말·새해 12/27~1/3 · 설날·추석은 전날~다음날.\n"
+                           "인사는 그날 처음 켤 때 내 캐릭터가 해요. 선물 상자는 친구 우클릭 → 🎮 놀기에서 보내요."))
         f = self._tab("🧸  친구별 설정", "friend_each")
         self.friend_cb = QComboBox()
         self.friend_cb.currentIndexChanged.connect(self._friend_changed)
@@ -3388,6 +3510,7 @@ class SettingsWindow(QWidget):
         self._refresh_sounds()
         self.auto_ck.setChecked(bool(c.get("autostart")))
         self.upd_ck.setChecked(bool(c.get("auto_update", True)))
+        self.event_ck.setChecked(bool(c.get("events", True)))
         self.hotkey_ck.setChecked(bool(c.get("hotkeys", True)))
         if self.o.net:
             self.code_lb.setText(c.get("code") or "(연결 중)")
@@ -3759,6 +3882,9 @@ class SettingsWindow(QWidget):
             c["autostart"] = self.auto_ck.isChecked()
             set_autostart(c["autostart"])
         c["auto_update"] = self.upd_ck.isChecked()
+        if self.event_ck.isChecked() != bool(c.get("events", True)):
+            c["events"] = self.event_ck.isChecked()
+            o._event_day = None
         if bool(c.get("hotkeys", True)) != self.hotkey_ck.isChecked():
             c["hotkeys"] = self.hotkey_ck.isChecked()
             o._unregister_hotkeys()
@@ -3779,7 +3905,7 @@ class SettingsWindow(QWidget):
                     or c["dizzy_text"] != old_dz:
                 c["greet_text"], c["hifive_text"], c["pet_text"], c["pet_mood"] = gt, ht, pt, pm
                 o.net.set_texts(gt, ht, pt, pm, c["dizzy_text"])
-            new_lines = {k: (ed.text().strip()[:dict((a, m) for a, _l, m in LINE_FIELDS)[k]] or LINE_DEFAULTS[k])
+            new_lines = {k: (ed.text().strip()[:dict((a, m) for a, _l, m in LINE_FIELDS + EVENT_FIELDS)[k]] or LINE_DEFAULTS[k])
                          for k, ed in self.line_edits.items()}
             if new_lines != {k: o.my_line(k) for k in LINE_DEFAULTS}:
                 c["lines"] = new_lines
@@ -4991,6 +5117,12 @@ class Gomrami(QWidget):
         self._chime_bubble = None
         self._error_shown = False
         self.particles = []         # 누르면 튀어나오는 이모지
+        self.event = None           # 오늘 하는 명절 이벤트
+        self._event_day = None
+        self.fall = []              # 명절 이벤트: 캐릭터 위로 내리는 눈·꽃가루·낙엽
+        self.ftimer = QTimer(self)
+        self.ftimer.setInterval(40)
+        self.ftimer.timeout.connect(self._tick_fall)
         self.ptimer = QTimer(self)
         self.ptimer.setInterval(16)
         self.ptimer.timeout.connect(self._tick_particles)
@@ -5426,6 +5558,230 @@ class Gomrami(QWidget):
             else:
                 i += 1
 
+    # ---- 명절 이벤트 🎄
+    def event_hat(self):
+        return EVENTS[self.event]["hat"] if self.event else ""
+
+    def event_line(self):
+        if not self.event:
+            return ""
+        key = "ev_" + self.event
+        if self.event == "newyear" and datetime.date.today().month == 12:
+            key = "ev_yearend"
+        return self.my_line(key)
+
+    def _event_tick(self):
+        """1초마다: 날짜가 바뀌면 이벤트 다시 정하기, 그날 처음이면 인사"""
+        today = datetime.date.today()
+        if today != self._event_day:
+            self._event_day = today
+            self.event = current_event(today) if self.cfg.get("events", True) else None
+            self.update_mask()
+            self.update()
+        if self.event and EVENTS[self.event]["fall"] and not self.ftimer.isActive() and self.isVisible():
+            self._fall_last = time.monotonic()
+            self.ftimer.start()
+        if self.event and not self.me.slot.isNull() and time.monotonic() - self._started_at > 4 \
+                and self.cfg.get("event_shown") != today.isoformat():
+            self.cfg["event_shown"] = today.isoformat()
+            save_config(self.cfg)
+            self.me.set_bubble(nl(self.event_line()), 6000, queue=True)
+            self.burst(self.me, EVENTS[self.event]["burst"], 6)
+
+    def _new_flake(self, s, kind, k):
+        dur = {"snow": (3.5, 6.0), "confetti": (3.0, 5.0), "leaf": (5.0, 8.0)}[kind]
+        sc = max(0.7, min(1.6, s.size / 80))
+        return {"sid": id(s), "k": k, "v": 1 / random.uniform(*dur), "fx": random.uniform(0.02, 0.98),
+                "ph": random.uniform(0, 6.3), "sz": sc * (random.uniform(2.5, 4.5) if kind == "snow" else
+                                                          random.uniform(3.0, 4.5) if kind == "confetti" else
+                                                          random.uniform(11, 15)),
+                "col": random.choice(CONFETTI_COLORS), "rot": random.uniform(0, 360), "vr": random.uniform(-200, 200)}
+
+    def _fall_kind(self):
+        return EVENTS[self.event]["fall"] if self.event and self.cfg.get("events", True) else ""
+
+    def _tick_fall(self):
+        kind = self._fall_kind()
+        if not kind or not self.isVisible():
+            self.fall = []
+            self.ftimer.stop()
+            self.update()
+            return
+        now = time.monotonic()
+        dt = min(0.1, now - getattr(self, "_fall_last", now))
+        self._fall_last = now
+        sps = {id(s): s for s in self.sprites() if not s.slot.isNull()}
+        had = {q["sid"] for q in self.fall}
+        alive, counts = [], {}
+        for q in self.fall:
+            if q["sid"] not in sps:
+                continue
+            q["k"] += q["v"] * dt
+            q["rot"] += q["vr"] * dt
+            if q["k"] < 1:
+                alive.append(q)
+                counts[q["sid"]] = counts.get(q["sid"], 0) + 1
+        for sid, s in sps.items():
+            n = max(2, int(s.size / 30)) if kind == "leaf" else max(4, int(s.size / 13))
+            for _ in range(n - counts.get(sid, 0)):     # 처음엔 여기저기, 그 뒤로는 위에서 새로
+                alive.append(self._new_flake(s, kind, 0.0 if sid in had else random.uniform(0, 1)))
+        self.fall = alive
+        area = QRectF()
+        for s in sps.values():
+            area = area.united(s.slot)
+        if not area.isNull():
+            self.update(area.toAlignedRect().adjusted(-4, -4, 4, 4))
+
+    def _paint_fall(self, p):
+        kind = self._fall_kind()
+        if not kind or not self.fall:
+            return
+        sps = {id(s): s for s in self.sprites()}
+        now = time.monotonic()
+        leaf = emoji_pixmap("🍂") if kind == "leaf" else None
+        p.save()
+        for q in self.fall:
+            s = sps.get(q["sid"])
+            if s is None or s.slot.isNull():
+                continue
+            r = s.slot
+            k = q["k"]
+            sway = math.sin(now * 1.4 + q["ph"]) * min(6.0, r.width() * 0.06)
+            x = r.left() + q["fx"] * r.width() + sway
+            y = r.top() + k * r.height()
+            p.setOpacity(min(1.0, k / 0.15, (1 - k) / 0.15))
+            z = q["sz"]
+            if kind == "snow":
+                p.setPen(QPen(QColor(150, 170, 200, 170), 0.8))
+                p.setBrush(QColor(255, 255, 255))
+                p.drawEllipse(QRectF(x - z / 2, y - z / 2, z, z))
+            elif kind == "confetti":
+                p.save()
+                p.translate(x, y)
+                p.rotate(q["rot"])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(q["col"]))
+                p.drawRect(QRectF(-z / 2, -z, z, z * 2))
+                p.restore()
+            elif leaf is not None:
+                p.save()
+                p.translate(x, y)
+                p.rotate(q["rot"] * 0.3)
+                p.drawPixmap(fit_rect(leaf, QRectF(-z / 2, -z / 2, z, z)), leaf, QRectF(leaf.rect()))
+                p.restore()
+        p.restore()
+
+    def event_badge_rect(self, s):
+        """설날·추석: 머리 오른쪽 위 장식"""
+        if not self.event or not EVENTS[self.event]["badge"] or s.slot.isNull():
+            return None
+        ir = s.image_rect()
+        sz = max(14.0, ir.width() * 0.34)
+        y = (ir.bottom() - sz) if self.flipped else ir.top()
+        return QRectF(ir.right() - sz * 0.85, y - (sz * -0.1 if self.flipped else sz * 0.1), sz, sz)
+
+    def hat_rect(self, s):
+        """모자가 그려지는 곳 (클릭 영역용, 넉넉하게)"""
+        if not self.event_hat() or s.slot.isNull():
+            return None
+        ir = s.image_rect()
+        w = ir.width()
+        if self.flipped:
+            return QRectF(ir.left() - w * 0.1, ir.bottom() - ir.height() * 0.4, w * 1.3, ir.height() * 0.4 + w * 0.65)
+        return QRectF(ir.left() - w * 0.1, ir.top() - w * 0.65, w * 1.3, ir.height() * 0.4 + w * 0.65)
+
+    def _paint_event_badges(self, p):
+        if not self.event or not EVENTS[self.event]["badge"]:
+            return
+        pm = emoji_pixmap(EVENTS[self.event]["badge"])
+        if pm is None:
+            return
+        for s in self.sprites():
+            r = self.event_badge_rect(s)
+            if r is not None:
+                p.drawPixmap(fit_rect(pm, r), pm, QRectF(pm.rect()))
+
+    def box_rect(self):
+        """받은 선물 상자 (내 캐릭터 왼쪽 아래)"""
+        boxes = self.cfg.get("gift_boxes") or []
+        if not boxes or self.me.slot.isNull():
+            return None
+        ir = self.me.image_rect()
+        sz = max(18.0, ir.width() * 0.36)
+        y = ir.top() if self.flipped else ir.bottom() - sz
+        return QRectF(ir.left() - sz * 0.35, y, sz, sz)
+
+    def _paint_boxes(self, p):
+        r = self.box_rect()
+        if r is None:
+            return
+        boxes = self.cfg["gift_boxes"]
+        kind = boxes[0].get("kind") if boxes[0].get("kind") in EVENTS else "xmas"
+        pm = emoji_pixmap(EVENTS[kind]["gift"])
+        if pm is not None:
+            p.drawPixmap(fit_rect(pm, r), pm, QRectF(pm.rect()))
+        if len(boxes) > 1:
+            d = max(12.0, r.width() * 0.45)
+            cr = QRectF(r.right() - d * 0.6, r.top() - d * 0.3, d, d)
+            p.setPen(QPen(QColor("white"), 1.2))
+            p.setBrush(QColor("#e5483b"))
+            p.drawEllipse(cr)
+            f = QFont(self.bfont)
+            f.setPointSize(7)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor("white"))
+            p.drawText(cr, Qt.AlignmentFlag.AlignCenter.value, "9+" if len(boxes) > 9 else str(len(boxes)))
+
+    def send_event_gift(self, s):
+        ev = self.event
+        if not (ev and self.net and s.uid) or time.time() - self._gift_sent.get("ev:" + s.uid, 0) < 5:
+            return
+        text, ok = QInputDialog.getText(self, APP_NAME, f"{s.name}에게 보낼 선물 쪽지 (40자까지, 비워도 돼요)",
+                                        QLineEdit.EchoMode.Normal, self.event_line())
+        if not ok or self.event != ev:
+            return
+        self._gift_sent["ev:" + s.uid] = time.time()
+        msg = " ".join(text.split())[:40]
+        self.net.send_event(s.uid, "evgift", f"{ev}|{msg}")
+        self.stat(s.uid, "evgift_out")
+        self.add_friendship(s.uid, 3)
+        self._fly(self.me, s, EVENTS[ev]["gift"], lambda: self.burst(s, ("✨", "💕"), 3))
+
+    def _receive_box(self, uid, s, kind, msg, ts):
+        boxes = self.cfg.setdefault("gift_boxes", [])
+        if any(b.get("from") == uid and b.get("ts") == ts for b in boxes) or len(boxes) >= 30:
+            return
+        boxes.append({"from": uid, "kind": kind, "msg": msg, "ts": ts})
+        save_config(self.cfg)
+        self.stat(uid, "evgift_in")
+        self.add_friendship(uid, 3)
+
+        def arrived():
+            self.update_mask()
+            self.update()
+        if not s.slot.isNull() and not self.me.slot.isNull():
+            self._fly(s, self.me, EVENTS[kind]["gift"], arrived)
+        else:
+            arrived()
+
+    def open_box(self):
+        boxes = self.cfg.get("gift_boxes") or []
+        if not boxes:
+            return
+        b = boxes.pop(0)
+        save_config(self.cfg)
+        kind = b.get("kind") if b.get("kind") in EVENTS else "xmas"
+        self.me.start_motion("happy", 1.0)
+        self.burst(self.me, EVENTS[kind]["burst"], 6)
+        self.me.set_bubble(nl(self.my_line("ev_open")), 3000, queue=True)
+        msg = str(b.get("msg") or "").strip()
+        if msg:                                   # 쪽지는 보낸 친구 캐릭터가 말함 (안 보이면 내 캐릭터 위에)
+            s = self.friends.get(b.get("from"))
+            (s if s is not None and not s.slot.isNull() else self.me).set_bubble(nl(msg), 6000, queue=True)
+        self.update_mask()
+        self.update()
+
     # ---- 생일 🎂
     def today_mmdd(self):
         return datetime.date.today().strftime("%m-%d")
@@ -5500,6 +5856,10 @@ class Gomrami(QWidget):
             ("👉", "콕 찌르기", lambda s=s: self._poke_from_menu(s), on),
             ("💞", "반응", lambda s=s: self._react_menu(s), on),
         ]
+        if self.event:                       # 명절 선물 상자 (친구가 꺼져 있어도 다음에 켜면 받음)
+            ev = EVENTS[self.event]
+            items.insert(0, (ev["gift"], f"{ev['name']} 선물", lambda s=s: self.send_event_gift(s),
+                             bool(self.net and self.net.visible)))
         self._sub_ring(s, items, f"{s.name}랑 놀기")
 
     def _react_menu(self, s):
@@ -7003,6 +7363,13 @@ class Gomrami(QWidget):
             cr = self.cake_rect(s)
             if cr is not None:
                 reg = reg.united(QRegion(cr.toAlignedRect().adjusted(-2, -2, 2, 2)))
+            for er in (self.event_badge_rect(s), self.hat_rect(s)):
+                if er is not None:
+                    reg = reg.united(QRegion(er.toAlignedRect().adjusted(-2, -2, 2, 2)))
+        xr = self.box_rect()
+        if xr is not None:
+            reg = reg.united(QRegion(xr.toAlignedRect().adjusted(-4, -6, 4, 2)))
+        for s in self.sprites():
             sr, _ = self.status_rect(s)
             if sr is not None:
                 reg = reg.united(QRegion(sr.toAlignedRect().adjusted(-1, -1, 1, 1)))
@@ -7058,6 +7425,9 @@ class Gomrami(QWidget):
         for s in self.sprites():
             s.paint(p)
         self._paint_cakes(p)
+        self._paint_event_badges(p)
+        self._paint_boxes(p)
+        self._paint_fall(p)
         self._paint_status(p)
         self._paint_hover(p)
         self._paint_zzz(p)
@@ -7095,6 +7465,10 @@ class Gomrami(QWidget):
         return None
 
     def mousePressEvent(self, e):
+        xr = self.box_rect()
+        if xr is not None and e.button() == Qt.MouseButton.LeftButton and xr.adjusted(-2, -2, 2, 2).contains(e.position()):
+            self.open_box()                               # 받은 명절 선물 상자 열기
+            return
         br = self.badge_rect()
         if br is not None and e.button() == Qt.MouseButton.LeftButton and br.adjusted(-2, -2, 2, 2).contains(e.position()):
             uid = self.cfg.get("last_unread")            # 안 읽은 메시지 동그라미 → 그 친구 대화창
@@ -7813,6 +8187,7 @@ class Gomrami(QWidget):
 
     # ---- 정각 알림
     def _check_hour(self):
+        self._event_tick()
         self._update_sleep()
         self._refresh_my_online()
         self._tick_focus()
@@ -8163,6 +8538,12 @@ class Gomrami(QWidget):
                         mine = (self._rps_out.pop(f, None) or ("", 0))[0]
                         if self._fresh(m, 60000) and len(parts) == 2 and parts[1] in RPS:
                             self._rps_result(s, mine if mine in RPS else parts[0], parts[1])
+                    elif ev == "evgift":                               # 명절 선물 상자 (꺼져 있을 때 온 것도 받음)
+                        kind, _sep, gmsg = str(m.get("text") or "").partition("|")
+                        ts = m.get("ts")
+                        if kind in EVENTS and isinstance(ts, (int, float)) and self.net \
+                                and self.net._now_server_ms() - ts < 14 * 86400000:
+                            self._receive_box(f, s, kind, gmsg.strip()[:40], ts)
                     elif ev in ("hug", "scare", "snow", "pinch", "hands", "yawn", "clap"):   # 친구의 반응
                         if self._fresh(m, 15000):
                             self._react_anim(ev, s, self.me)

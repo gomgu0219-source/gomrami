@@ -51,10 +51,14 @@ try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer   # mp3 등 wav 가 아닌 소리
 except Exception:
     QMediaPlayer = QAudioOutput = None
+try:
+    from PySide6.QtMultimedia import QMediaDevices                 # 지금 기본 스피커 찾기
+except Exception:
+    QMediaDevices = None
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.52"
+APP_VERSION = "1.0.53"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -686,12 +690,33 @@ def sound_duration_ms(path):
     return 0
 
 
+def _sync_audio_device(kind, obj, out):
+    """재생기는 만들 때의 스피커에 묶여 있음. 컴퓨터 켜자마자 실행됐거나 이어폰·스피커가 바뀌었으면
+    지금 기본 스피커로 다시 연결 (안 하면 소리가 안 남)"""
+    if QMediaDevices is None or obj is None:
+        return
+    try:
+        dev = QMediaDevices.defaultAudioOutput()
+        if dev.isNull():
+            return
+        if kind == "fx" and obj.audioDevice() != dev:
+            obj.setAudioDevice(dev)
+        elif kind == "mp" and out is not None and out.device() != dev:
+            out.setDevice(dev)
+    except Exception as e:
+        log(f"스피커 다시 연결 실패: {e}")
+
+
+_sound_errs = set()
+
+
 def play_sound(path, volume=0.7):
     p = resolve_path(path)
     if not p or not os.path.exists(p):
         QApplication.beep()
         return
     kind, obj, out = _player_for(p) or ("fallback", None, None)
+    _sync_audio_device(kind, obj, out)
     if kind == "fx" and obj.status() != QSoundEffect.Status.Error:
         obj.setVolume(volume)
         obj.play()
@@ -700,6 +725,9 @@ def play_sound(path, volume=0.7):
         obj.setPosition(0)
         obj.play()
     else:
+        if kind != "fallback" and p not in _sound_errs:     # 한 파일당 한 번만 기록
+            _sound_errs.add(p)
+            log(f"소리 재생기 오류 → 대체 방식으로 재생: {os.path.basename(p)}")
         _play_fallback(p)
 
 
@@ -3394,7 +3422,7 @@ class SettingsWindow(QWidget):
             f.addRow(label, _row(ed, self._emoji_btn(ed)))
         f.addRow("", _hint("크리스마스 12/20~26 · 연말·새해 12/27~1/3 · 설날·추석은 전날~다음날.\n"
                            "인사는 그날 처음 켤 때 내 캐릭터가 해요. 선물 상자는 친구 우클릭 → 🎮 놀기에서 보내요.\n"
-                           "선물 상자 열 때: {선물} → 받은 물건, {이름} → 보낸 친구 이름"))
+                           "'선물 상자 열 때'는 선물을 보낸 친구 화면에 떠요. {선물} → 받은 물건, {이름} → 보낸 친구 이름"))
         f = self._tab("🧸  친구별 설정", "friend_each")
         self.friend_cb = QComboBox()
         self.friend_cb.currentIndexChanged.connect(self._friend_changed)
@@ -5855,12 +5883,19 @@ class Gomrami(QWidget):
         else:
             arrived()
 
-    def _gift_opened(self, uid, gid):
-        """내가 보낸 선물을 친구가 열었음"""
+    def _gift_opened(self, uid, gid, s=None, line=""):
+        """내가 보낸 선물을 친구가 열었음 → 친구 캐릭터가 친구가 정한 '선물 상자 열 때' 대사"""
         it = self._find_gift_log("out", uid, gid)
         if it is not None and not it.get("opened"):
             it["opened"] = True
             save_config(self.cfg)
+        if line and s is not None and not s.slot.isNull():
+            s.start_motion("happy", 1.0)
+            item = (it or {}).get("item")
+            if item:
+                self.show_emote(s, item, 3.0)
+            self.burst(s, ("✨", "💕"), 4)
+            s.set_bubble(nl(line), 6000, queue=True)
 
     def open_box(self):
         boxes = self.cfg.get("gift_boxes") or []
@@ -5879,17 +5914,18 @@ class Gomrami(QWidget):
         else:
             it["opened"] = True
         save_config(self.cfg)
-        if gid and self.net and uid:              # 보낸 친구 기록에 '열어봄' 표시
-            self.net.send_event(uid, "evgift_open", gid)
+        if gid and self.net and uid:              # 보낸 친구 화면: 기록에 '열어봄' + 내 캐릭터가 '선물 상자 열 때' 대사
+            line = self.my_line("ev_open").replace("{선물}", item or EVENTS[kind]["gift"])
+            line = line.replace("{이름}", s.name if s is not None else "")
+            self.net.send_event(uid, "evgift_open", f"{gid}|{line}"[:60])
         self.me.start_motion("happy", 1.0)
         self.burst(self.me, EVENTS[kind]["burst"], 6)
         if item:
             self.show_emote(self.me, item, 3.0)
-        self.me.set_bubble(self.line_of(self.me, "ev_open", 선물=item or EVENTS[kind]["gift"],
-                                        이름=s.name if s is not None else ""), 3000, queue=True)
         msg = str(b.get("msg") or "").strip()
-        if msg:                                   # 쪽지는 보낸 친구 캐릭터가 말함 (안 보이면 내 캐릭터 위에)
-            (s if s is not None and not s.slot.isNull() else self.me).set_bubble(nl(msg), 6000, queue=True)
+        if msg:                                   # 받은 쪽지는 바로 보여 줌 (보낸 친구 캐릭터가 말함, 안 보이면 내 캐릭터 위에)
+            t = s if s is not None and not s.slot.isNull() else self.me
+            t.set_bubble(nl(msg), 10000)
         self.update_mask()
         self.update()
 
@@ -8663,9 +8699,9 @@ class Gomrami(QWidget):
                                 and self.net._now_server_ms() - ts < 14 * 86400000:
                             self._receive_box(f, s, kind, gitem, gid, gmsg.strip()[:40], ts)
                     elif ev == "evgift_open":                          # 내가 보낸 명절 선물을 친구가 열었음
-                        gid = str(m.get("text") or "")
+                        gid, _sep, oline = str(m.get("text") or "").partition("|")
                         if re.fullmatch(r"[a-z0-9]{6}", gid):
-                            self._gift_opened(f, gid)
+                            self._gift_opened(f, gid, s, oline.strip()[:53] if self._fresh(m, 60000) else "")
                     elif ev in ("hug", "scare", "snow", "pinch", "hands", "yawn", "clap"):   # 친구의 반응
                         if self._fresh(m, 15000):
                             self._react_anim(ev, s, self.me)

@@ -58,7 +58,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.53"
+APP_VERSION = "1.0.54"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -624,6 +624,7 @@ def ensure_default_sounds():
 
 
 _players = {}      # (경로, 수정 시각) -> (종류, 재생기, 출력)
+APP_LOCK = {"lk": None}            # 중복 실행 방지 잠금 (업데이트할 때 새 곰람이에게 넘겨줌)
 
 
 def _play_fallback(p):
@@ -7990,9 +7991,14 @@ class Gomrami(QWidget):
         path, self._update_path = self._update_path, None
         ver = self.cfg.pop("pending_update", None)
         save_config(self.cfg)
+        lk = APP_LOCK.get("lk")
         try:
+            if lk is not None:
+                lk.unlock()                          # 새 곰람이가 기다리지 않고 바로 시작하게
             Updater.replace_and_restart(path)
         except Exception as e:
+            if lk is not None:
+                lk.tryLock(0)
             log(f"업데이트 적용 실패: {e}")
             if ver:                                  # 다음에 켤 때 한 번 더 해 봄
                 self.cfg["pending_update"] = ver
@@ -8000,7 +8006,25 @@ class Gomrami(QWidget):
             self.me.set_bubble(f"{UPDATE_FAIL} 프로그램을 바꾸지 못했어요.\n"
                                "백신 프로그램이 막았을 수 있어요. 다음에 켤 때 다시 해 볼게요\n(누르면 다운로드 페이지 열기)", 15000)
             return
-        self._quit()
+        self.hide()
+        self._wait_new_instance(time.monotonic())
+
+    def _wait_new_instance(self, t0):
+        """새 곰람이가 켜진 걸 확인한 뒤에 꺼짐. 40초 안에 안 켜지면 지금 곰람이가 그대로 남음 (캐릭터가 사라지지 않게)"""
+        probe = QLockFile(LOCK_PATH)
+        probe.setStaleLockTime(0)
+        if not probe.tryLock(0):                     # 새 곰람이가 잠금을 잡았음 = 켜졌음
+            self._quit()
+            return
+        if time.monotonic() - t0 < 40:
+            probe.unlock()
+            QTimer.singleShot(1000, lambda: self._wait_new_instance(t0))
+            return
+        APP_LOCK["lk"] = probe                       # 계속 실행
+        log("업데이트 후 새 곰람이가 켜지지 않아서 지금 곰람이를 계속 씀")
+        self.show()
+        self.relayout()
+        self.me.set_bubble(f"{UPDATE_FAIL} 새 버전이 켜지지 않았어요.\n다음에 곰람이를 켤 때 새 버전으로 켜져요", 12000)
 
     # ---- 설정 창
     def open_settings(self, tab=None, uid=None):
@@ -8787,7 +8811,12 @@ def main():
     if not lock.tryLock(wait_ms):
         if not again:
             QMessageBox.information(None, APP_NAME, "곰람이가 이미 실행 중이에요.")
+        else:
+            log("예전 곰람이가 아직 켜져 있어서 새로 시작하지 않음")
         return 0
+    APP_LOCK["lk"] = lock
+    if again:
+        log(f"다시 시작 ({APP_VERSION}{', 업데이트 후' if '--updated' in sys.argv else ''})")
     if getattr(sys, "frozen", False):
         Updater.cleanup_old()
         QTimer.singleShot(5000, Updater.cleanup_old)

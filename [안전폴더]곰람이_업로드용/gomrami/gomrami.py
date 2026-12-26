@@ -58,7 +58,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.56"
+APP_VERSION = "1.0.57"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -148,10 +148,10 @@ GIFT_ITEMS = {                    # 명절 선물로 고를 수 있는 물건
 }
 GIFT_ITEM_SET = {i for v in GIFT_ITEMS.values() for i in v}
 GIFT_LOG_MAX = 300
-LINE_DEFAULTS.update({"seek": "찾았다! 🙈", "caught": "들켰다! 😝", "hidewin": "여기 있었지롱~ 😜",
+LINE_DEFAULTS.update({"seek": "찾았다! 🙈", "caught": "들켰다! 😝", "hidewin": "여기 있었지롱~ 😜", "hide": "어디 숨었게? 🙈",
                       "doodle": "같이 그리자! ✏️"})
-SHARED_LINES = SHARED_LINES + ("seek", "caught", "hidewin", "doodle")
-LINE_FIELDS = LINE_FIELDS + (("seek", "숨바꼭질 찾았을 때", 30), ("caught", "숨바꼭질 들켰을 때", 30),
+SHARED_LINES = SHARED_LINES + ("seek", "caught", "hidewin", "doodle", "hide")
+LINE_FIELDS = LINE_FIELDS + (("hide", "숨바꼭질 숨을 때", 30), ("seek", "숨바꼭질 찾았을 때", 30), ("caught", "숨바꼭질 들켰을 때", 30),
                              ("hidewin", "숨바꼭질 못 찾았을 때", 30), ("doodle", "같이 그리자고 할 때", 30))
 CONFETTI_COLORS = ("#e53935", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#fb8c00")
 
@@ -5990,7 +5990,8 @@ class Gomrami(QWidget):
         self.usage_timer = QTimer(self)
         self.usage_timer.timeout.connect(self._usage_tick)
         self.usage_timer.start(USAGE_STEP * 1000)
-        self._hide = None           # 숨바꼭질 중
+        self._hide = None           # 숨바꼭질: 숨은 친구를 찾는 중
+        self._my_hide = None        # 숨바꼭질: 내 캐릭터가 숨은 중
         self.doodles = {}           # 친구 uid → 같이 낙서장 창
         self._doodle_sent, self._doodle_inv = {}, {}
         self.ptimer = QTimer(self)
@@ -6524,20 +6525,96 @@ class Gomrami(QWidget):
         save_usage(self.usage)
         UsageWindow(self).exec()
 
-    # ---- 숨바꼭질 🙈
-    def start_hide(self, s):
-        if self._hide or s.slot.isNull() or s is self.me:
+    # ---- 숨바꼭질 🙈 (내 캐릭터가 숨고, 친구가 자기 화면에서 찾음)
+    def hide_from(self, s):
+        if self._my_hide or self.me.slot.isNull() or not (self.net and self.net.visible and s.uid and s.online):
             return
-        self.burst(s, ("💨", "💨"), 5)
-        s.hiding = True
+        self.net.send_event(s.uid, "hide")
+        self.me.set_bubble(self.line_of(self.me, "hide"), 1200)
+        me = self.me
+
+        def go():
+            if self._my_hide:
+                return
+            self.burst(me, ("💨", "💨"), 5)
+            me.clear_bubble()
+            me.hiding = True
+            self.update_mask()
+            self.update()
+            w = PeekWindow(self, me)
+            w.setToolTip(f"{s.name} 화면에 숨는 중 · 우클릭하면 그만 숨기")
+            w.show()
+            self._my_hide = {"s": s, "w": w, "t0": time.monotonic()}
+            QTimer.singleShot(200000, lambda w=w: self._my_hide_end("win") if self._my_hide and self._my_hide["w"] is w else None)
+        QTimer.singleShot(1200, go)
+
+    def _my_hide_end(self, result, secs=""):
+        """내 캐릭터가 숨바꼭질을 끝내고 나옴. result: caught(들킴) / win(못 찾음) / None(그만둠)"""
+        mh = self._my_hide
+        if not mh:
+            return
+        self._my_hide = None
+        w = mh["w"]
+        w.timer.stop()
+        w.close()
+        w.deleteLater()
+        me, s = self.me, mh["s"]
+        me.hiding = False
         self.update_mask()
         self.update()
-        w = PeekWindow(self, s)
-        w.show()
-        self._hide = {"s": s, "w": w, "t0": time.monotonic()}
-        QTimer.singleShot(180000, lambda w=w: self._seek_end(w, False))   # 3분 지나면 스스로 나옴
+        self.burst(me, ("✨", "💫"), 5)
+        me.start_motion("happy", 1.0)
+        if result == "caught":
+            me.set_bubble(self.line_of(me, "caught"), 3000)
+            if s.uid in self.friends and not s.slot.isNull():
+                self.show_emote(s, "🙈", 2.5)
+                s.set_bubble(self.line_of(s, "seek") + (f"\n⏱️ {secs}초" if secs.isdigit() else ""), 4000, queue=True)
+        elif result == "win":
+            me.set_bubble(self.line_of(me, "hidewin"), 3500)
+
+    def start_hide(self, s):
+        """친구가 숨음 → 내 화면 가장자리에 숨은 친구 캐릭터를 찾기"""
+        if self._hide or s.slot.isNull() or s is self.me:
+            return
+        self.show_emote(s, "🙈", 1.5)
+        s.set_bubble(self.line_of(s, "hide"), 1500)
+
+        def go():
+            if self._hide or s.slot.isNull():
+                return
+            self.burst(s, ("💨", "💨"), 5)
+            s.clear_bubble()
+            s.hiding = True
+            self.update_mask()
+            self.update()
+            w = PeekWindow(self, s)
+            w.setToolTip("찾았으면 누르기 · 우클릭하면 포기")
+            w.show()
+            self._hide = {"s": s, "w": w, "t0": time.monotonic()}
+            QTimer.singleShot(180000, lambda w=w: self._seek_end(w, False))   # 3분 지나면 스스로 나옴
+        QTimer.singleShot(1500, go)
+
+    def _seek_cancel(self, s):
+        """숨은 친구가 그만둠"""
+        h = self._hide
+        if not h or h["s"] is not s:
+            return
+        self._hide = None
+        h["w"].timer.stop()
+        h["w"].close()
+        h["w"].deleteLater()
+        s.hiding = False
+        self.update_mask()
+        self.update()
 
     def _seek_end(self, w, found):
+        mh = self._my_hide
+        if mh and mh["w"] is w:                    # 숨어 있는 내 캐릭터를 내가 누름
+            if not found:                            # 우클릭 = 그만 숨기
+                if self.net and mh["s"].uid:
+                    self.net.send_event(mh["s"].uid, "hide_cancel")
+                self._my_hide_end(None)
+            return
         h = self._hide
         if not h or h["w"] is not w:
             return
@@ -6553,6 +6630,8 @@ class Gomrami(QWidget):
         s.start_motion("happy", 1.0)
         if not found:
             s.set_bubble(self.line_of(s, "hidewin"), 3500)
+            if self.net and s.uid:
+                self.net.send_event(s.uid, "hide_end")
             return
         secs = max(1, round(time.monotonic() - h["t0"]))
         best = None
@@ -6961,7 +7040,7 @@ class Gomrami(QWidget):
             ("📌", "쪽지 붙이기", lambda s=s: self.send_note(s), on),
             ("👉", "콕 찌르기", lambda s=s: self._poke_from_menu(s), on),
             ("💞", "반응", lambda s=s: self._react_menu(s), on),
-            ("🙈", "숨바꼭질", lambda s=s: self.start_hide(s), not self._hide),
+            ("🙈", "숨바꼭질", lambda s=s: self.hide_from(s), on and not self._my_hide),
             ("✏️", "같이 그리기", lambda s=s: self.open_doodle(s), bool(self.net and s.uid)),
         ]
         if self.event:                       # 명절 선물 상자 (친구가 꺼져 있어도 다음에 켜면 받음)
@@ -9345,6 +9424,10 @@ class Gomrami(QWidget):
             w.close()
         if self._hide:
             self._seek_end(self._hide["w"], False)
+        if self._my_hide:
+            if self.net and self._my_hide["s"].uid:
+                self.net.send_event(self._my_hide["s"].uid, "hide_cancel")
+            self._my_hide_end(None)
         if self.settings_win is not None and self.settings_win.isVisible():
             self.settings_win.close()          # 닫으면서 저장
         for w in list(self.chats.values()):
@@ -9742,6 +9825,16 @@ class Gomrami(QWidget):
                         gid, _sep, oline = str(m.get("text") or "").partition("|")
                         if re.fullmatch(r"[a-z0-9]{6}", gid):
                             self._gift_opened(f, gid, s, oline.strip()[:53] if self._fresh(m, 60000) else "")
+                    elif ev == "hide":                                 # 친구가 숨음 → 내 화면에서 찾기
+                        if self._fresh(m, 60000):
+                            self.start_hide(s)
+                    elif ev == "hide_cancel":                          # 숨은 친구가 그만둠
+                        self._seek_cancel(s)
+                    elif ev == "hide_end":                             # 친구가 못 찾음 → 내 캐릭터 나오기
+                        if self._my_hide and self._my_hide["s"].uid == f:
+                            self._my_hide_end("win")
+                    elif ev == "seek" and self._my_hide and self._my_hide["s"].uid == f:   # 친구가 숨은 나를 찾음
+                        self._my_hide_end("caught", str(m.get("text") or "")[:6])
                     elif ev == "seek":                                 # 친구가 숨바꼭질로 내 캐릭터를 찾음
                         if self._fresh(m, 60000):
                             secs = str(m.get("text") or "")[:6]

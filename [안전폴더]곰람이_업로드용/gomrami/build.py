@@ -14,8 +14,90 @@ def run(cmd):
     subprocess.check_call(cmd)
 
 
+SMOKE = r"""
+import datetime, os, sys
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+sys.argv = ["gomrami"]
+import gomrami as g
+from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+g.Win32.init()
+print("proc_ok", g.Win32.proc_ok, "idle", g.Win32.idle_seconds())
+print("fg", g.Win32.foreground_exe())
+print("wins", len(g.Win32.top_windows()))
+print("desc", g.Win32.file_description(sys.executable))
+print("np", repr(g.read_now_playing()), g._WINRT)
+class O:
+    pass
+o = O()
+o.usage = {"days": {datetime.date.today().isoformat(): {"python.exe": 3700, "a.exe": 20}}, "names": {"python.exe": "Python"}}
+o.cfg = {"track_usage": True}
+w = g.UsageWindow(o)
+for i in range(4):
+    w.cb.setCurrentIndex(i)
+w.grab()
+class S:
+    pass
+s = S()
+s.uid, s.name = "u1", "friend"
+o.net, o.doodles = None, {}
+saved = []
+o.add_sticker_data = lambda data: saved.append(len(data)) or True
+g.QMessageBox.information = staticmethod(lambda *a, **k: None)
+g.QMessageBox.warning = staticmethod(lambda *a, **k: None)
+d = g.DoodleWindow(o, s)
+d.show()
+d.cur = {"c": "#e53935", "w": 12, "p": [(10, 10), (500, 500), (900, 100)], "t": 0}
+d.finish_stroke()
+d.cur = {"c": g.DOODLE_ERASE, "w": 28, "p": [(500, 500)], "t": 0}
+d.finish_stroke()
+d.on_remote("put", "/", {"k1": {"c": "#1e88e5", "w": 5, "p": "1,1 300,700", "t": 5}})
+d.on_remote("put", "/k2", {"c": "#43a047", "w": 12, "p": "50,50 60,60", "t": 9})
+d.on_remote("put", "/k1", None)
+d.on_remote("patch", "/", {"k3": {"p": "5,5 6,6"}})
+d.canvas.grab()
+d._save_sticker()
+assert saved and saved[0] > 100, saved
+d.close()
+s2 = S()
+s2.size = 80
+pm = QPixmap(80, 80)
+pm.fill(QColor("#c08040"))
+s2.scaled = pm
+s2._head_box = lambda: (0.1, 0.5, 0.8)
+o.default_pm = pm
+o._seek_end = lambda *a: None
+for _ in range(8):
+    pw = g.PeekWindow(o, s2)
+    pw.grab()
+    pw.close()
+print("SMOKE OK")
+"""
+
+
+def smoke_test():
+    """새 기능이 Windows에서 실제로 도는지 화면 없이 확인 (실패하면 빌드 중단)"""
+    path = os.path.join(HERE, "build", "smoke_test.py")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(SMOKE)
+    env = dict(os.environ, PYTHONPATH=HERE)
+    print("> smoke test")
+    subprocess.check_call([sys.executable, path], env=env, cwd=os.path.join(HERE, "build"))
+
+
 def main():
     run([sys.executable, "-m", "pip", "install", "--upgrade", "PySide6", "pyinstaller", "pillow"])
+    winrt_ok = False
+    if sys.platform == "win32":                      # 지금 듣는 노래 (Windows 미디어 정보). 안 되면 창 제목으로 대신함
+        try:
+            run([sys.executable, "-m", "pip", "install", "--upgrade", "winrt-runtime", "winrt-Windows.Foundation",
+                 "winrt-Windows.Foundation.Collections", "winrt-Windows.Media.Control"])
+            winrt_ok = True
+        except subprocess.CalledProcessError as e:
+            print("winrt 설치 실패 (창 제목으로 대신함):", e)
+        smoke_test()
 
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
            "--name", "곰람이", "gomrami.py"]
@@ -23,6 +105,8 @@ def main():
     cmd[4:4] = ["--add-data", f"{os.path.join(HERE, 'default_assets')}{os.pathsep}default_assets"]
     if sys.platform == "win32":
         cmd.insert(4, "--onefile")
+        if winrt_ok:
+            cmd[4:4] = ["--collect-all", "winrt"]
     elif sys.platform == "darwin":
         cmd[4:4] = ["--osx-bundle-identifier", "com.gomrami.widget"]
 

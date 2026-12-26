@@ -58,7 +58,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.55"
+APP_VERSION = "1.0.56"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -204,6 +204,7 @@ TYPE_BOUNCES = (("끄기", 0.0), ("약하게", 0.08), ("보통", 0.14), ("세게
 SOUND_EXTS = (".wav", ".mp3", ".ogg", ".m4a", ".flac")
 FRIEND_SIZES = (("나와 같게", 0),) + SIZES
 FRIEND_GAP_MAX = 300      # 친구와 간격 최대(px)
+FRIEND_GAP_MIN = -100     # 그림 여백이 넓으면 겹쳐서 붙일 수 있게
 FRIEND_PREF_DEFAULT = {"size": 0, "msg_time": 30, "sound": True, "sound_mode": "friend", "custom_sound": "",
                        "anniv": "", "ddays": []}
 SOUND_SHARE_LIMIT = 200_000   # 이 크기 이하 소리만 친구에게 전달됨
@@ -216,6 +217,7 @@ DEFAULT_CONFIG = {
     "offset_y": 0,                    # 작업 표시줄 선에서 띄울 거리(px). 음수면 살짝 겹침
     "friend_gap": 8,                  # 내 곰람이와 친구 곰람이 사이 간격(px)
     "seat_order": [],                 # 자리 순서 (왼쪽부터, 내 곰람이는 "me")
+    "seat_dx": {},                    # 친구 캐릭터마다 직접 옮긴 거리 (px, +는 오른쪽)
     "stickers": [],                   # 내가 만든 이모티콘 파일 이름
     "screen": "",                     # 표시할 모니터 이름 (비우면 주 모니터)
     "chime_text": "{오전오후} {시}시예요!",
@@ -3696,16 +3698,17 @@ class SettingsWindow(QWidget):
         f.addRow("", self.np_ck)
         f.addRow("", _hint("재생 중인 곡 제목만 보여요. 오프라인으로 보일 땐 친구에게 안 보내요."))
         self.gap_sl = QSlider(Qt.Orientation.Horizontal)
-        self.gap_sl.setRange(0, FRIEND_GAP_MAX)
+        self.gap_sl.setRange(FRIEND_GAP_MIN, FRIEND_GAP_MAX)
         self.gap_sp = QSpinBox()
         self.gap_sp.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)   # 화살표 버튼이 깨져 보여서 숨김
-        self.gap_sp.setRange(0, FRIEND_GAP_MAX)
+        self.gap_sp.setRange(FRIEND_GAP_MIN, FRIEND_GAP_MAX)
         self.gap_sp.setSuffix(" px")
         self.gap_sl.valueChanged.connect(self.gap_sp.setValue)
         self.gap_sp.valueChanged.connect(self.gap_sl.setValue)
         self.gap_sp.valueChanged.connect(self._gap_changed)
         f.addRow("친구와 간격", _row(self.gap_sl, self.gap_sp))
-        f.addRow("", _hint("움직이면 바로 화면에 보여요."))
+        f.addRow("", _hint("움직이면 바로 화면에 보여요. 그림 여백 때문에 멀어 보이면 - 로 줄여서 겹칠 수 있어요.\n"
+                           "친구 캐릭터 하나만 옮기려면 Shift 누른 채 좌우로 끌거나, 더보기 → '이 캐릭터만 옮기기'."))
         f = self._tab("💬  말풍선 문구", "texts")
         f.addRow(_hint("문구에 / 를 넣으면 줄바꿈, 😀 버튼으로 이모지를 넣어요. 모두 친구 화면에도 보여요."))
         self._section(f, "내 캐릭터 위")
@@ -6201,7 +6204,31 @@ class Gomrami(QWidget):
             save_config(self.cfg)
             self.place()
 
+    def seat_dx(self, s):
+        d = self.cfg.get("seat_dx")
+        try:
+            v = int((d or {}).get(s.uid, 0)) if isinstance(d, dict) and s.uid else 0
+        except (TypeError, ValueError):
+            v = 0
+        lim = int(s.size * 3)
+        return max(-lim, min(lim, v))
+
+    def _arm_nudge(self, s):
+        self._nudge_armed = (s, time.monotonic())
+        QToolTip.showText(QCursor.pos(), f"{s.name} 캐릭터를 좌우로 끌어서 옮기세요 (30초 안에)", self)
+
+    def _reset_nudge(self, s):
+        d = self.cfg.get("seat_dx")
+        if isinstance(d, dict) and s.uid in d:
+            del d[s.uid]
+            save_config(self.cfg)
+            self.place()
+
     def _add_seat_actions(self, m, s):
+        if s is not self.me and s.uid:
+            m.addAction("↔ 이 캐릭터만 옮기기").triggered.connect(lambda *_: self._arm_nudge(s))
+            if self.seat_dx(s):
+                m.addAction("↺ 옮긴 위치 되돌리기").triggered.connect(lambda *_: self._reset_nudge(s))
         seq = self.seat_sequence(self.anchor["ltr"] if self.anchor else True)
         if len(seq) < 2 or s not in seq:
             return
@@ -6215,7 +6242,7 @@ class Gomrami(QWidget):
 
     def friend_gap(self):
         try:
-            return max(0, min(FRIEND_GAP_MAX, int(self.cfg.get("friend_gap", self.GAP))))
+            return max(FRIEND_GAP_MIN, min(FRIEND_GAP_MAX, int(self.cfg.get("friend_gap", self.GAP))))
         except (TypeError, ValueError):
             return self.GAP
 
@@ -6229,9 +6256,13 @@ class Gomrami(QWidget):
         gap = self.friend_gap()
         seq = self.seat_sequence(a["ltr"])
         i = seq.index(self.me)
-        left_w = sum(s.size + gap for s in seq[:i])
-        right_w = sum(gap + s.size for s in seq[i + 1:])
-        W = max(280, self.MARGIN * 2 + left_w + my + right_w)
+        rel, x = {}, -sum(s.size + gap for s in seq[:i])           # 내 곰람이 왼쪽 끝 = 0
+        for s in seq:
+            rel[id(s)] = x + (0 if s is self.me else self.seat_dx(s))
+            x += (my if s is self.me else s.size) + gap
+        lo = min([0.0] + [rel[id(s)] for s in seq])
+        hi = max([float(my)] + [rel[id(s)] + s.size for s in seq if s is not self.me])
+        W = int(max(280, self.MARGIN * 2 + hi - lo))
         fm = QFontMetrics(self.bfont)
         need = max([0] + [fm.boundingRect(QRect(0, 0, BUBBLE_W, 4000), TEXT_FLAGS, b.bubble_text).height() + 34
                           for b in self.sprites() if b.bubble_text])
@@ -6240,9 +6271,9 @@ class Gomrami(QWidget):
         gx, gy, gw, gh = a["g"]
         cx = a["cx"]
         if a["ltr"]:
-            win_x = cx - my / 2 - left_w - self.MARGIN
+            win_x = cx - my / 2 + lo - self.MARGIN
         else:
-            win_x = cx + my / 2 + right_w + self.MARGIN - W
+            win_x = cx - my / 2 + hi + self.MARGIN - W
         win_x = int(round(max(gx, min(gx + gw - W, win_x))))
         oy = int(self.cfg.get("offset_y") or 0)
         win_y = int(round(a["line"] + oy)) if self.flipped else int(round(a["line"] - oy - H))
@@ -6252,10 +6283,9 @@ class Gomrami(QWidget):
                 return QRectF(x, 0, size, size * 1.3)
             return QRectF(x, H - size * 1.3, size, size * 1.3)
 
-        x = cx - my / 2 - left_w - win_x
+        base = cx - my / 2 - win_x
         for s in seq:                          # 왼쪽부터 자리 순서대로
-            s.slot = slot(x, s.size)
-            x += s.size + gap
+            s.slot = slot(base + rel[id(s)], s.size)
         for s in self.sprites():
             if s.bubble_text:
                 self.layout_bubble(s)
@@ -8611,6 +8641,14 @@ class Gomrami(QWidget):
         s = self._sprite_at(e.position())
         if not s:
             return
+        armed = getattr(self, "_nudge_armed", None)
+        if e.button() == Qt.MouseButton.LeftButton and s is not self.me and s.uid and (
+                (e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                or (armed and armed[0] is s and time.monotonic() - armed[1] < 30)):
+            self._nudge_armed = None                       # 이 캐릭터만 좌우로 옮기기
+            self._nudge = (s, e.globalPosition().x(), self.seat_dx(s))
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            return
         if e.button() == Qt.MouseButton.LeftButton:
             self._press = (s, e.globalPosition(), self.anchor["cx"])
             self._press_off = self.cfg["offsets"].get(self.anchor["mode"])     # 던지면 원래 자리로 돌려놓기
@@ -8626,6 +8664,20 @@ class Gomrami(QWidget):
             self._show_menu(s)
 
     def mouseMoveEvent(self, e):
+        nd = getattr(self, "_nudge", None)
+        if nd and (e.buttons() & Qt.MouseButton.LeftButton):
+            s, x0, dx0 = nd
+            lim = int(s.size * 3)
+            v = max(-lim, min(lim, round(dx0 + e.globalPosition().x() - x0)))
+            d = self.cfg.get("seat_dx")
+            if not isinstance(d, dict):
+                d = self.cfg["seat_dx"] = {}
+            if v:
+                d[s.uid] = v
+            else:
+                d.pop(s.uid, None)
+            self.place()
+            return
         if self._press and (e.buttons() & Qt.MouseButton.LeftButton):
             s, start, start_cx = self._press
             d = e.globalPosition() - start
@@ -8666,6 +8718,11 @@ class Gomrami(QWidget):
         super().leaveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and getattr(self, "_nudge", None):
+            self._nudge = None
+            self.unsetCursor()
+            save_config(self.cfg)
+            return
         if e.button() != Qt.MouseButton.LeftButton or not self._press:
             return
         s = self._press[0]

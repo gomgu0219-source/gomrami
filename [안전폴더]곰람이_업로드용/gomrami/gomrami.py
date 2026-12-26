@@ -58,7 +58,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.54"
+APP_VERSION = "1.0.55"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -148,6 +148,11 @@ GIFT_ITEMS = {                    # 명절 선물로 고를 수 있는 물건
 }
 GIFT_ITEM_SET = {i for v in GIFT_ITEMS.values() for i in v}
 GIFT_LOG_MAX = 300
+LINE_DEFAULTS.update({"seek": "찾았다! 🙈", "caught": "들켰다! 😝", "hidewin": "여기 있었지롱~ 😜",
+                      "doodle": "같이 그리자! ✏️"})
+SHARED_LINES = SHARED_LINES + ("seek", "caught", "hidewin", "doodle")
+LINE_FIELDS = LINE_FIELDS + (("seek", "숨바꼭질 찾았을 때", 30), ("caught", "숨바꼭질 들켰을 때", 30),
+                             ("hidewin", "숨바꼭질 못 찾았을 때", 30), ("doodle", "같이 그리자고 할 때", 30))
 CONFETTI_COLORS = ("#e53935", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#fb8c00")
 
 
@@ -251,6 +256,8 @@ DEFAULT_CONFIG = {
     "type_bounce": 0.14,              # 키보드 칠 때 도잉도잉 세기 (0 = 끔)
     "autostart": True,
     "show_online": True,              # 친구에게 접속 중으로 보이기
+    "share_np": True,                 # 듣고 있는 노래를 캐릭터 위에 (친구에게도)
+    "track_usage": True,              # 프로그램 사용 시간 기록 (내 컴퓨터에만)
     "share_typing": True,             # 키보드 칠 때 뵤잉을 친구 화면에도 (오프라인이면 안 보냄)
     "auto_update": True,              # 켤 때·12시간마다 새 버전 확인
     "unread": {},                     # 친구 uid -> 안 읽은 메시지 수
@@ -1273,6 +1280,105 @@ def mac_hide_dock_icon():
 
 # ---------------------------------------------------------------- Windows 작업 표시줄 / 전체 화면 감지
 
+# ---------------------------------------------------------------- 지금 듣는 노래 · 사용 시간
+
+NP_MAX = 60                       # 지금 듣는 노래 글자 수
+NP_SHOW = 24                      # 캐릭터 위에 보일 때 글자 수
+USAGE_PATH = os.path.join(DATA_DIR, "usage.json")
+USAGE_STEP = 5                    # 사용 시간 확인 간격 (초)
+USAGE_IDLE_S = 300                # 이만큼 아무것도 안 누르면 자리 비움으로 보고 안 셈 (전체 화면은 셈)
+USAGE_KEEP_DAYS = 62
+_WINRT = {"ok": None}
+
+
+def _np_gsmtc():
+    """Windows 미디어 정보(재생 중인 곡). 쓸 수 없으면 None"""
+    if _WINRT["ok"] is False:
+        return None
+    try:
+        import asyncio
+        from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as _MM
+    except Exception as e:
+        _WINRT["ok"] = False
+        log(f"미디어 정보 기능이 없어서 창 제목으로 대신 찾음: {e}")
+        return None
+
+    async def go():
+        mgr = await _MM.request_async()
+        for ses in list(mgr.get_sessions()):
+            info = ses.get_playback_info()
+            if info is None or int(info.playback_status) != 4:     # 4 = 재생 중
+                continue
+            props = await ses.try_get_media_properties_async()
+            t = (props.title or "").strip()
+            a = (props.artist or "").strip()
+            if t:
+                return f"{t} - {a}" if a and a not in t else t
+        return ""
+    try:
+        r = asyncio.run(go())
+        _WINRT["ok"] = True
+        return r
+    except Exception as e:
+        if _WINRT["ok"] is None:
+            log(f"미디어 정보 읽기 실패: {e}")
+        return None
+
+
+def _np_titles():
+    """창 제목으로 찾기 (유튜브·유튜브 뮤직·스포티파이)"""
+    for h, t in Win32.top_windows():
+        t = re.sub(r"^\(\d+\)\s*", "", t).strip()
+        m = re.match(r"^(.+?) - YouTube( Music)?(\s|$)", t)
+        if m and m.group(1).strip() not in ("YouTube", "YouTube Music"):
+            return m.group(1).strip()
+        if t and not t.startswith("Spotify") and os.path.basename(Win32.exe_of_hwnd(h)).lower() == "spotify.exe":
+            return t
+    return ""
+
+
+def read_now_playing():
+    if sys.platform != "win32":
+        return ""
+    r = _np_gsmtc()
+    if r is None:
+        r = _np_titles() if Win32.ok else ""
+    return " ".join(str(r or "").split())[:NP_MAX]
+
+
+def load_usage():
+    u = {"days": {}, "names": {}}
+    try:
+        d = _read_json_dict(USAGE_PATH)
+        if isinstance(d.get("days"), dict):
+            u["days"] = {k: {a: float(b) for a, b in v.items() if isinstance(b, (int, float))}
+                         for k, v in d["days"].items() if isinstance(v, dict) and re.fullmatch(r"\d{4}-\d\d-\d\d", k)}
+        if isinstance(d.get("names"), dict):
+            u["names"] = {k: str(v)[:60] for k, v in d["names"].items() if isinstance(v, str)}
+    except Exception:
+        pass
+    return u
+
+
+def save_usage(u):
+    try:
+        cut = (datetime.date.today() - datetime.timedelta(days=USAGE_KEEP_DAYS)).isoformat()
+        for k in [k for k in u["days"] if k < cut]:
+            del u["days"][k]
+        os.makedirs(DATA_DIR, exist_ok=True)
+        _write_text_safely(USAGE_PATH, json.dumps(u, ensure_ascii=False))
+    except Exception as e:
+        log(f"사용 시간 저장 실패: {e}")
+
+
+def fmt_dur(sec):
+    m = int(sec // 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}시간 {m}분"
+    return f"{m}분" if m else "1분 미만"
+
+
 class Win32:
     """Windows 전용 기능. 다른 OS나 실패 시에는 None/False 를 돌려줌."""
     ok = False
@@ -1319,6 +1425,144 @@ class Win32:
             cls.ok = True
         except Exception as e:
             log(f"Windows 기능 초기화 실패: {e}")
+            return
+
+        try:                                            # 사용 시간·노래 찾기용
+            import ctypes
+            from ctypes import wintypes
+            u, k = cls.user32, ctypes.windll.kernel32
+
+            class LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+            cls.LASTINPUTINFO = LASTINPUTINFO
+            cls.WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            u.GetWindowThreadProcessId.restype = wintypes.DWORD
+            u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u.GetWindowTextLengthW.restype = ctypes.c_int
+            u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+            u.GetWindowTextW.restype = ctypes.c_int
+            u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u.EnumWindows.restype = wintypes.BOOL
+            u.EnumWindows.argtypes = [cls.WNDENUMPROC, wintypes.LPARAM]
+            u.GetLastInputInfo.restype = wintypes.BOOL
+            u.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+            k.OpenProcess.restype = wintypes.HANDLE
+            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k.CloseHandle.restype = wintypes.BOOL
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                     ctypes.POINTER(wintypes.DWORD)]
+            k.GetTickCount.restype = wintypes.DWORD
+            k.GetTickCount.argtypes = []
+            cls.kernel32 = k
+            cls.proc_ok = True
+        except Exception as e:
+            log(f"사용 시간 기능 초기화 실패: {e}")
+
+    proc_ok = False
+
+    @classmethod
+    def idle_seconds(cls):
+        """마지막으로 키보드·마우스를 쓴 뒤 지난 시간"""
+        if not cls.proc_ok:
+            return 0.0
+        try:
+            li = cls.LASTINPUTINFO()
+            li.cbSize = cls.ct.sizeof(li)
+            if not cls.user32.GetLastInputInfo(cls.ct.byref(li)):
+                return 0.0
+            return ((cls.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0
+        except Exception:
+            return 0.0
+
+    @classmethod
+    def exe_of_hwnd(cls, hwnd):
+        if not cls.proc_ok or not hwnd:
+            return ""
+        try:
+            ct, wt = cls.ct, cls.wt
+            pid = wt.DWORD()
+            cls.user32.GetWindowThreadProcessId(hwnd, ct.byref(pid))
+            h = cls.kernel32.OpenProcess(0x1000, False, pid.value)      # 정보 읽기만
+            if not h:
+                return ""
+            try:
+                buf = ct.create_unicode_buffer(1024)
+                n = wt.DWORD(1024)
+                if cls.kernel32.QueryFullProcessImageNameW(h, 0, buf, ct.byref(n)):
+                    return buf.value
+            finally:
+                cls.kernel32.CloseHandle(h)
+        except Exception:
+            pass
+        return ""
+
+    @classmethod
+    def foreground_exe(cls):
+        if not cls.proc_ok:
+            return ""
+        return cls.exe_of_hwnd(cls.user32.GetForegroundWindow())
+
+    @classmethod
+    def top_windows(cls):
+        """보이는 창들의 (창, 제목)"""
+        if not cls.proc_ok:
+            return []
+        ct, u = cls.ct, cls.user32
+        out = []
+
+        def cb(h, _l):
+            try:
+                if u.IsWindowVisible(h):
+                    n = u.GetWindowTextLengthW(h)
+                    if 0 < n < 1000:
+                        buf = ct.create_unicode_buffer(n + 1)
+                        u.GetWindowTextW(h, buf, n + 1)
+                        out.append((h, buf.value))
+            except Exception:
+                pass
+            return True
+        try:
+            u.EnumWindows(cls.WNDENUMPROC(cb), 0)
+        except Exception:
+            pass
+        return out
+
+    @classmethod
+    def file_description(cls, path):
+        """프로그램 이름 (파일 설명). 없으면 빈 값"""
+        if not cls.proc_ok or not path:
+            return ""
+        try:
+            ct, wt = cls.ct, cls.wt
+            v = ct.windll.version
+            v.GetFileVersionInfoSizeW.restype = wt.DWORD
+            v.GetFileVersionInfoSizeW.argtypes = [wt.LPCWSTR, ct.POINTER(wt.DWORD)]
+            v.GetFileVersionInfoW.restype = wt.BOOL
+            v.GetFileVersionInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ct.c_void_p]
+            v.VerQueryValueW.restype = wt.BOOL
+            v.VerQueryValueW.argtypes = [ct.c_void_p, wt.LPCWSTR, ct.POINTER(ct.c_void_p), ct.POINTER(wt.UINT)]
+            size = v.GetFileVersionInfoSizeW(path, None)
+            if not size:
+                return ""
+            buf = ct.create_string_buffer(size)
+            if not v.GetFileVersionInfoW(path, 0, size, buf):
+                return ""
+            p, ln = ct.c_void_p(), wt.UINT()
+            langs = []
+            if v.VerQueryValueW(buf, "\\VarFileInfo\\Translation", ct.byref(p), ct.byref(ln)) and ln.value >= 4 and p.value:
+                arr = (wt.WORD * (ln.value // 2)).from_address(p.value)
+                langs = [(arr[i], arr[i + 1]) for i in range(0, len(arr) - 1, 2)]
+            for lang, cp in langs + [(0x0412, 0x04B0), (0x0409, 0x04B0), (0x0409, 0x04E4)]:
+                q = f"\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"
+                if v.VerQueryValueW(buf, q, ct.byref(p), ct.byref(ln)) and ln.value > 1 and p.value:
+                    s = ct.wstring_at(p.value).strip()
+                    if s:
+                        return s[:60]
+        except Exception:
+            pass
+        return ""
 
     @classmethod
     def register_hotkey(cls, hwnd, hid, vk):
@@ -1950,6 +2194,94 @@ class FirebaseNet:
             data["text"] = text
         self._db("POST", f"inbox/{fuid}", data)
 
+    # ---- 지금 듣는 노래 (바뀔 때만 올리고, 친구들은 원래 1분마다 받아 가는 프로필로 봄)
+    def set_np(self, text):
+        if self.ready:
+            self.submit(self._upload_np, text if self.visible else "", key="np")
+
+    def _upload_np(self, text):
+        if text:
+            self._db("PUT", f"users/{self.uid}/profile/np", {"t": text[:NP_MAX], "ts": {".sv": "timestamp"}})
+        else:
+            self._db("DELETE", f"users/{self.uid}/profile/np")
+
+    # ---- 같이 낙서장 (내 그림은 users/나/doodle/친구 에, 친구 그림은 users/친구/doodle/나 를 실시간으로 봄)
+    def doodle_load(self, fuid):
+        if self.ready:
+            self.submit(self._doodle_load, fuid)
+
+    def _doodle_load(self, fuid):
+        d = self._db("GET", f"users/{self.uid}/doodle/{fuid}")
+        self.on_event("doodle_mine", fuid, d if isinstance(d, dict) else {})
+
+    def doodle_add(self, fuid, stroke):
+        if self.ready:
+            data = dict(stroke)
+            data["t"] = {".sv": "timestamp"}
+            self.submit(self._db, "POST", f"users/{self.uid}/doodle/{fuid}", data)
+
+    def doodle_clear(self, fuid):
+        if self.ready:
+            self.submit(self._db, "DELETE", f"users/{self.uid}/doodle/{fuid}")
+
+    def watch(self, path, tag):
+        """경로 하나를 실시간으로 지켜봄. 돌려준 것을 set() 하면 멈춤"""
+        stop = threading.Event()
+        threading.Thread(target=self._watch_loop, args=(path, tag, stop), daemon=True).start()
+        return stop
+
+    def _watch_loop(self, path, tag, stop):
+        backoff = 2
+        while not stop.is_set():
+            if not self.ready:
+                time.sleep(1)
+                continue
+            conn = None
+            try:
+                self._ensure_token()
+                url = self._db_url(path)
+                for _ in range(3):
+                    u = urllib.parse.urlsplit(url)
+                    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+                    conn = cls(u.netloc, timeout=45)
+                    conn.request("GET", f"{u.path}?{u.query}", headers={"Accept": "text/event-stream"})
+                    resp = conn.getresponse()
+                    if resp.status in (301, 302, 307, 308) and resp.getheader("Location"):
+                        url = urllib.parse.urljoin(url, resp.getheader("Location"))
+                        conn.close()
+                        continue
+                    break
+                if resp.status != 200:
+                    raise HttpError(resp.status, resp.read().decode("utf-8", "replace"))
+                backoff = 2
+                event = None
+                for raw in iter(resp.readline, b""):
+                    if stop.is_set():
+                        break
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        if event in ("put", "patch"):
+                            try:
+                                d = json.loads(line[5:].strip())
+                            except ValueError:
+                                d = None
+                            if isinstance(d, dict):
+                                self.on_event("watch", tag, event, d.get("path") or "/", d.get("data"))
+                        elif event in ("auth_revoked", "cancel"):
+                            break
+            except Exception as e:
+                if not stop.is_set():
+                    log(f"실시간 보기 끊김: {describe_error(e)}")
+            finally:
+                if conn:
+                    conn.close()
+            if stop.is_set():
+                break
+            time.sleep(backoff)
+            backoff = min(10, backoff * 2)
+
     def set_bday(self, mmdd):
         if self.ready:
             self.submit(self._upload_prof_key, "bday", mmdd or None)
@@ -2209,6 +2541,11 @@ class FirebaseNet:
             st = prof.get("status")
             gt, ht, pt = prof.get("greet"), prof.get("hifive"), prof.get("pet")
             wx = prof.get("wx")
+            npv = prof.get("np")
+            np_t = ""
+            if isinstance(npv, dict) and isinstance(npv.get("t"), str) and isinstance(npv.get("ts"), (int, float)) \
+                    and now - npv["ts"] < 6 * 60000:              # 6분 넘게 안 바뀌었으면 (곰람이가 꺼졌으면) 안 보임
+                np_t = " ".join(npv["t"].split())[:NP_MAX]
             try:
                 fav = self._friend_avatar(fuid, str(prof.get("avatar_ver") or ""))
             except Exception as e:
@@ -2222,6 +2559,7 @@ class FirebaseNet:
             result[fuid] = {
                 "status": str(st)[:STATUS_MAX] if isinstance(st, str) else "",
                 "wx": clean_wx(wx),
+                "np": np_t,
                 "sleep": prof.get("sleep") is True,
                 "bday": prof.get("bday") if isinstance(prof.get("bday"), str) and re.fullmatch(r"\d\d-\d\d", prof.get("bday")) else "",
                 "focus": int(prof.get("focus")) if isinstance(prof.get("focus"), (int, float)) and not isinstance(prof.get("focus"), bool) else 0,
@@ -2586,6 +2924,8 @@ class Sprite(QObject):
         self.online = True
         self.image_ver = None
         self.status = ""             # 상태 메시지
+        self.np = ""                 # 지금 듣는 노래
+        self.hiding = False          # 숨바꼭질로 숨은 중
         self.wx = None               # 친구가 올린 날씨·문구 (마우스를 올리면 보임)
         self.bday = ""               # 친구 생일 "MM-DD"
         self.focus_end = 0           # 집중 끝나는 서버 시각(ms), 0이면 집중 안 함
@@ -2898,7 +3238,7 @@ class Sprite(QObject):
         p.restore()
 
     def paint(self, p):
-        if self.launching:
+        if self.launching or self.hiding:
             return
         dw, dh = self.draw_size()
         sq = max(-0.35, min(0.3, self.squash + self.w.breath(self)))
@@ -3352,6 +3692,9 @@ class SettingsWindow(QWidget):
         self.share_typing_ck = QCheckBox("키보드 칠 때 뵤잉을 친구 화면에도 보여주기")
         f.addRow("", self.share_typing_ck)
         f.addRow("", _hint("친 횟수만 보내고 어떤 키인지는 안 보내요. 오프라인으로 보일 땐 항상 꺼져요."))
+        self.np_ck = QCheckBox("🎵 듣고 있는 노래를 캐릭터 위에 보여주기 (친구에게도)")
+        f.addRow("", self.np_ck)
+        f.addRow("", _hint("재생 중인 곡 제목만 보여요. 오프라인으로 보일 땐 친구에게 안 보내요."))
         self.gap_sl = QSlider(Qt.Orientation.Horizontal)
         self.gap_sl.setRange(0, FRIEND_GAP_MAX)
         self.gap_sp = QSpinBox()
@@ -3483,6 +3826,9 @@ class SettingsWindow(QWidget):
         f = self._tab("⚙️  일반", "general")
         self.auto_ck = QCheckBox("컴퓨터 시작 시 자동 실행")
         f.addRow(self.auto_ck)
+        self.usage_ck = QCheckBox("⏱️ 프로그램 사용 시간 기록 (내 컴퓨터에만 저장)")
+        if sys.platform == "win32":
+            f.addRow(self.usage_ck)
         self.upd_ck = QCheckBox("새 버전 자동으로 확인")
         chk = QPushButton("지금 확인")
         chk.setObjectName("light")
@@ -3548,6 +3894,7 @@ class SettingsWindow(QWidget):
         self._refresh_sounds()
         self.auto_ck.setChecked(bool(c.get("autostart")))
         self.upd_ck.setChecked(bool(c.get("auto_update", True)))
+        self.usage_ck.setChecked(bool(c.get("track_usage", True)))
         self.event_ck.setChecked(bool(c.get("events", True)))
         self.hotkey_ck.setChecked(bool(c.get("hotkeys", True)))
         if self.o.net:
@@ -3559,6 +3906,7 @@ class SettingsWindow(QWidget):
             self.hifive_edit.setText(c.get("hifive_text") or "하이파이브!")
             self.online_ck.setChecked(bool(c.get("show_online", True)))
             self.share_typing_ck.setChecked(bool(c.get("share_typing", True)))
+            self.np_ck.setChecked(bool(c.get("share_np", True)))
             self.cheer_edit.setText(c.get("cheer_text") or "화이팅!")
             mood = c.get("pet_mood") if c.get("pet_mood") in PET_DEFAULT else "love"
             self.pet_mood_cb.blockSignals(True)
@@ -3920,6 +4268,7 @@ class SettingsWindow(QWidget):
             c["autostart"] = self.auto_ck.isChecked()
             set_autostart(c["autostart"])
         c["auto_update"] = self.upd_ck.isChecked()
+        c["track_usage"] = self.usage_ck.isChecked()
         if self.event_ck.isChecked() != bool(c.get("events", True)):
             c["events"] = self.event_ck.isChecked()
             o._event_day = None
@@ -3949,6 +4298,9 @@ class SettingsWindow(QWidget):
                 c["lines"] = new_lines
                 o.share_lines()
             c["share_typing"] = self.share_typing_ck.isChecked()
+            if self.np_ck.isChecked() != bool(c.get("share_np", True)):
+                c["share_np"] = self.np_ck.isChecked()
+                QTimer.singleShot(0, o._np_tick)
             c["cheer_text"] = self.cheer_edit.text().strip()[:40] or "화이팅!"
             vis = self.online_ck.isChecked()
             if vis != bool(c.get("show_online", True)):
@@ -4305,6 +4657,420 @@ class QaLogWindow(QDialog):
         close = QPushButton("닫기")
         close.clicked.connect(self.accept)
         lay.addWidget(close)
+
+
+class UsageWindow(QDialog):
+    """프로그램 사용 시간 (내 컴퓨터에만 저장)"""
+
+    PERIODS = (("오늘", 0), ("어제", 1), ("최근 7일", 7), ("최근 30일", 30))
+
+    def __init__(self, owner):
+        super().__init__(None)
+        self.o = owner
+        self.setWindowTitle("⏱️ 프로그램 사용 시간")
+        self.resize(420, 560)
+        self.setStyleSheet("QDialog { background: #f4f1ec; } QTextBrowser { background: #ffffff; border: 1px solid #ddd6cc;"
+                           " border-radius: 10px; padding: 8px; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; }")
+        lay = QVBoxLayout(self)
+        self.cb = QComboBox()
+        for label, key in self.PERIODS:
+            self.cb.addItem(label, key)
+        self.cb.currentIndexChanged.connect(self.refresh)
+        lay.addWidget(self.cb)
+        self.tb = QTextBrowser()
+        lay.addWidget(self.tb)
+        row = QHBoxLayout()
+        clear = QPushButton("기록 모두 지우기")
+        clear.setObjectName("light")
+        clear.clicked.connect(self._clear)
+        close = QPushButton("닫기")
+        close.clicked.connect(self.accept)
+        row.addWidget(clear)
+        row.addStretch(1)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self.refresh()
+
+    def _days(self):
+        key = self.cb.currentData()
+        today = datetime.date.today()
+        if key == 0:
+            return [today]
+        if key == 1:
+            return [today - datetime.timedelta(days=1)]
+        return [today - datetime.timedelta(days=i) for i in range(key)]
+
+    def refresh(self):
+        e = html_escape
+        u = self.o.usage
+        if not self.o.cfg.get("track_usage", True):
+            self.tb.setHtml('<p style="color:#9a8f82;">설정에서 \'프로그램 사용 시간 기록\'이 꺼져 있어요.</p>')
+            return
+        agg, used_days = {}, 0
+        for d in self._days():
+            day = u["days"].get(d.isoformat()) or {}
+            if day:
+                used_days += 1
+            for k, v in day.items():
+                agg[k] = agg.get(k, 0) + v
+        total = sum(agg.values())
+        if not total:
+            self.tb.setHtml('<p style="color:#9a8f82;">아직 기록이 없어요.<br>곰람이가 켜져 있는 동안 앞에 띄운 프로그램 시간을 세요.</p>')
+            return
+        items = sorted(agg.items(), key=lambda kv: -kv[1])
+        if len(items) > 20:
+            rest = sum(v for _k, v in items[19:])
+            items = items[:19] + [("__rest__", rest)]
+        top = items[0][1]
+        parts = [f'<p style="font-size:15pt; margin-bottom:0;"><b>{fmt_dur(total)}</b></p>']
+        if self.cb.currentData() >= 7 and used_days:
+            parts.append(f'<p style="color:#a39888; margin-top:0;">하루 평균 {fmt_dur(total / used_days)} (쓴 날 {used_days}일 기준)</p>')
+        parts.append('<table width="100%" cellspacing="0" cellpadding="3">')
+        for k, v in items:
+            name = "그 밖의 프로그램" if k == "__rest__" else (u["names"].get(k) or os.path.splitext(k)[0])
+            pct = max(1, int(v / top * 100))
+            parts.append(f'<tr><td>{e(name)}</td><td align="right" style="color:#7a6f62;">{fmt_dur(v)}</td></tr>'
+                         f'<tr><td colspan="2"><table width="100%" cellspacing="0" cellpadding="0"><tr>'
+                         f'<td width="{pct}%" bgcolor="#f0a36b"><font size="1">&nbsp;</font></td>'
+                         f'<td width="{100 - pct}%"></td></tr></table></td></tr>')
+        parts.append('</table><p style="color:#b5aa9c; font-size:8pt;">앞에 띄워 둔 프로그램만 세고, 5분 넘게 아무것도 안 누르면 '
+                     '자리 비움으로 보고 안 세요 (전체 화면 영상은 셈). 기록은 이 컴퓨터에만 있어요.</p>')
+        self.tb.setHtml("".join(parts))
+
+    def _clear(self):
+        if QMessageBox.question(self, APP_NAME, "사용 시간 기록을 모두 지울까요? 되돌릴 수 없어요.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.o.usage = {"days": {}, "names": {}}
+        save_usage(self.o.usage)
+        self.refresh()
+
+
+class PeekWindow(QWidget):
+    """숨바꼭질: 화면 가장자리에서 빼꼼 내다보는 친구 캐릭터"""
+
+    def __init__(self, owner, s):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.o, self.s = owner, s
+        pm = s.scaled if not s.scaled.isNull() else owner.default_pm
+        side = max(48, int(s.size))
+        pm = pm.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        ht = s._head_box()[0] if hasattr(s, "_head_box") else 0.0
+        show = min(0.7, ht + 0.38)                  # 머리만 살짝 보이게
+        scr = random.choice(QGuiApplication.screens() or [QGuiApplication.primaryScreen()])
+        g = scr.availableGeometry()
+        self.edge = random.choice(("left", "right", "top", "bottom"))
+        rot = {"bottom": 0, "top": 180, "left": 90, "right": -90}[self.edge]
+        self.img = pm.transformed(QTransform().rotate(rot), Qt.TransformationMode.SmoothTransformation)
+        W, H = self.img.width(), self.img.height()
+        if self.edge in ("top", "bottom"):
+            vh = max(12, int(H * show))
+            x = random.randint(g.left() + int(g.width() * 0.1), max(g.left() + int(g.width() * 0.1), g.right() - int(g.width() * 0.1) - W))
+            y = g.bottom() - vh + 1 if self.edge == "bottom" else g.top()
+            self.setGeometry(x, y, W, vh)
+            self.base = QPointF(0, 0) if self.edge == "bottom" else QPointF(0, vh - H)
+            self.out = QPointF(0, 1) if self.edge == "bottom" else QPointF(0, -1)
+        else:
+            vw = max(12, int(W * show))
+            y = random.randint(g.top() + int(g.height() * 0.1), max(g.top() + int(g.height() * 0.1), g.bottom() - int(g.height() * 0.1) - H))
+            x = g.left() if self.edge == "left" else g.right() - vw + 1
+            self.setGeometry(x, y, vw, H)
+            self.base = QPointF(vw - W, 0) if self.edge == "left" else QPointF(0, 0)
+            self.out = QPointF(-1, 0) if self.edge == "left" else QPointF(1, 0)
+        self.t0 = time.monotonic()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update)
+        self.timer.start(50)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        el = time.monotonic() - self.t0
+        amp = 3 if el < 45 else 8                   # 오래 못 찾으면 더 들썩들썩
+        k = (math.sin(el * 2.2) + 1) / 2
+        d = amp * k
+        p.drawPixmap(self.base + self.out * d, self.img)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.o._seek_end(self, True)
+        elif e.button() == Qt.MouseButton.RightButton:
+            self.o._seek_end(self, False)
+
+
+DOODLE_COLORS = ("#222222", "#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#ff80ab", "#8d6e63")
+DOODLE_ERASE = "#ffffff"
+DOODLE_WIDTHS = ((5, "가늘게"), (12, "보통"), (28, "굵게"))
+DOODLE_MAX_PTS = 300
+
+
+def parse_stroke(v):
+    """서버에 저장된 선 하나 → {"c", "w", "p": [(x, y)], "t"} (이상하면 None)"""
+    if not isinstance(v, dict) or not isinstance(v.get("p"), str):
+        return None
+    c = v.get("c") if isinstance(v.get("c"), str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v.get("c") or "") else "#222222"
+    w = v.get("w") if isinstance(v.get("w"), (int, float)) and not isinstance(v.get("w"), bool) else 12
+    pts = []
+    for tok in v["p"].split()[:DOODLE_MAX_PTS]:
+        a, _sep, b = tok.partition(",")
+        try:
+            pts.append((max(0, min(1000, int(a))), max(0, min(1000, int(b)))))
+        except ValueError:
+            continue
+    if not pts:
+        return None
+    t = v.get("t") if isinstance(v.get("t"), (int, float)) else 0
+    return {"c": c, "w": max(1, min(60, int(w))), "p": pts, "t": t}
+
+
+def paint_strokes(p, strokes, side, erase_clear=False):
+    sc = side / 1000.0
+    for st in strokes:
+        if st["c"] == DOODLE_ERASE and erase_clear:
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        pen = QPen(QColor(st["c"]), max(1.0, st["w"] * sc), Qt.PenStyle.SolidLine,
+                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        pts = st["p"]
+        if len(pts) == 1:
+            p.drawPoint(QPointF(pts[0][0] * sc, pts[0][1] * sc))
+        else:
+            path = QPainterPath(QPointF(pts[0][0] * sc, pts[0][1] * sc))
+            for x, y in pts[1:]:
+                path.lineTo(QPointF(x * sc, y * sc))
+            p.drawPath(path)
+        if st["c"] == DOODLE_ERASE and erase_clear:
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+
+class DoodleCanvas(QWidget):
+    SIDE = 360
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setFixedSize(self.SIDE, self.SIDE)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _pt(self, e):
+        pos = e.position()
+        return (max(0, min(1000, int(pos.x() / self.SIDE * 1000))), max(0, min(1000, int(pos.y() / self.SIDE * 1000))))
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor("#ffffff"))
+        strokes = self.win.all_strokes()
+        if self.win.cur:
+            strokes = strokes + [self.win.cur]
+        paint_strokes(p, strokes, self.SIDE)
+        p.setPen(QPen(QColor("#ddd6cc"), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(0.5, 0.5, self.SIDE - 1, self.SIDE - 1))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.win.cur = {"c": self.win.color, "w": self.win.pen_w, "p": [self._pt(e)], "t": 0}
+            self.update()
+
+    def mouseMoveEvent(self, e):
+        cur = self.win.cur
+        if cur is None:
+            return
+        x, y = self._pt(e)
+        lx, ly = cur["p"][-1]
+        if abs(x - lx) + abs(y - ly) >= 4:
+            cur["p"].append((x, y))
+            if len(cur["p"]) >= DOODLE_MAX_PTS:            # 너무 길면 나눠서 올림
+                self.win.finish_stroke()
+                self.win.cur = {"c": cur["c"], "w": cur["w"], "p": [(x, y)], "t": 0}
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.win.cur is not None:
+            self.win.finish_stroke()
+            self.update()
+
+
+class DoodleWindow(QWidget):
+    """친구랑 같이 낙서장 (서로 그린 선이 바로 보임)"""
+
+    def __init__(self, owner, s):
+        super().__init__(None)
+        self.o, self.s, self.uid = owner, s, s.uid
+        self.setWindowTitle(f"✏️ {s.name}랑 같이 그리기")
+        self.setStyleSheet("QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; }"
+                           " QToolButton { border: 2px solid transparent; border-radius: 13px; }"
+                           " QToolButton:checked { border: 2px solid #5a4a3a; }")
+        self.mine, self.theirs, self.cur = {}, {}, None
+        self._n = 0
+        self.color, self.pen_w = DOODLE_COLORS[0], DOODLE_WIDTHS[1][0]
+        lay = QVBoxLayout(self)
+        self.canvas = DoodleCanvas(self)
+        lay.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignHCenter)
+        cols = QHBoxLayout()
+        self.color_btns = []
+        for c in DOODLE_COLORS + (DOODLE_ERASE,):
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setFixedSize(26, 26)
+            if c == DOODLE_ERASE:
+                b.setText("🧽")
+                b.setToolTip("지우개")
+            else:
+                b.setStyleSheet(f"QToolButton {{ background: {c}; }}")
+            b.clicked.connect(lambda _=False, c=c: self._pick_color(c))
+            cols.addWidget(b)
+            self.color_btns.append((c, b))
+        lay.addLayout(cols)
+        ws = QHBoxLayout()
+        self.w_btns = []
+        for w, label in DOODLE_WIDTHS:
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setObjectName("light")
+            b.clicked.connect(lambda _=False, w=w: self._pick_width(w))
+            ws.addWidget(b)
+            self.w_btns.append((w, b))
+        lay.addLayout(ws)
+        row = QHBoxLayout()
+        clr = QPushButton("모두 지우기")
+        clr.setObjectName("light")
+        clr.clicked.connect(self._clear_all)
+        save = QPushButton("이모티콘으로 저장")
+        save.setObjectName("light")
+        save.clicked.connect(self._save_sticker)
+        close = QPushButton("닫기")
+        close.clicked.connect(self.close)
+        row.addWidget(clr)
+        row.addWidget(save)
+        row.addStretch(1)
+        row.addWidget(close)
+        lay.addLayout(row)
+        hint = QLabel("친구도 이 창을 열면 서로 그리는 게 바로 보여요. 그림은 닫아도 남아 있어요.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9a8f82; font-size: 8pt;")
+        lay.addWidget(hint)
+        self._pick_color(self.color)
+        self._pick_width(self.pen_w)
+        self.stop = None
+        net = owner.net
+        if net and net.ready and self.uid:
+            self.stop = net.watch(f"users/{self.uid}/doodle/{net.uid}", "doodle:" + self.uid)
+            net.doodle_load(self.uid)
+
+    def _pick_color(self, c):
+        self.color = c
+        for cc, b in self.color_btns:
+            b.setChecked(cc == c)
+        if c == DOODLE_ERASE:
+            self._pick_width(DOODLE_WIDTHS[2][0])
+
+    def _pick_width(self, w):
+        self.pen_w = w
+        for ww, b in self.w_btns:
+            b.setChecked(ww == w)
+
+    def all_strokes(self):
+        return sorted(list(self.mine.values()) + list(self.theirs.values()), key=lambda st: st["t"] or 0)
+
+    def finish_stroke(self):
+        st, self.cur = self.cur, None
+        if not st or not st["p"]:
+            return
+        net = self.o.net
+        st["t"] = net._now_server_ms() if net else time.time() * 1000
+        self._n += 1
+        self.mine[f"~{self._n}"] = st
+        if net and self.uid:
+            net.doodle_add(self.uid, {"c": st["c"], "w": st["w"], "p": " ".join(f"{x},{y}" for x, y in st["p"])})
+
+    def load_mine(self, d):
+        for k, v in d.items():
+            st = parse_stroke(v)
+            if st:
+                self.mine[k] = st
+        self.canvas.update()
+
+    def on_remote(self, event, path, data):
+        """친구 그림이 바뀜 (실시간)"""
+        parts = [x for x in path.split("/") if x]
+        if not parts:
+            if event == "put":
+                self.theirs = {}
+            for k, v in (data or {}).items() if isinstance(data, dict) else ():
+                st = parse_stroke(v)
+                if st:
+                    self.theirs[k] = st
+                else:
+                    self.theirs.pop(k, None)
+        elif len(parts) == 1:
+            st = parse_stroke(data)
+            if st:
+                self.theirs[parts[0]] = st
+            else:
+                self.theirs.pop(parts[0], None)
+        self.canvas.update()
+
+    def clear_mine(self):
+        self.mine = {}
+        self.canvas.update()
+
+    def _clear_all(self):
+        if QMessageBox.question(self, APP_NAME, "그림을 모두 지울까요? 친구 쪽 그림도 지워져요.") != QMessageBox.StandardButton.Yes:
+            return
+        self.mine, self.theirs = {}, {}
+        net = self.o.net
+        if net and self.uid:
+            net.doodle_clear(self.uid)
+            net.send_event(self.uid, "doodle_clear")
+        self.canvas.update()
+
+    def _save_sticker(self):
+        strokes = self.all_strokes()
+        if not strokes:
+            QMessageBox.information(self, APP_NAME, "아직 그린 게 없어요.")
+            return
+        xs = [x for st in strokes if st["c"] != DOODLE_ERASE for x, _y in st["p"]]
+        ys = [y for st in strokes if st["c"] != DOODLE_ERASE for _x, y in st["p"]]
+        if not xs:
+            QMessageBox.information(self, APP_NAME, "아직 그린 게 없어요.")
+            return
+        side = 512
+        img = QImage(side, side, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        paint_strokes(p, strokes, side, erase_clear=True)
+        p.end()
+        pad = 40
+        sc = side / 1000.0
+        x0, x1 = max(0, int(min(xs) * sc) - pad), min(side, int(max(xs) * sc) + pad)
+        y0, y1 = max(0, int(min(ys) * sc) - pad), min(side, int(max(ys) * sc) + pad)
+        sq = max(x1 - x0, y1 - y0)
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        crop = QImage(sq, sq, QImage.Format.Format_ARGB32_Premultiplied)
+        crop.fill(Qt.GlobalColor.transparent)
+        p = QPainter(crop)
+        p.drawImage(QPointF(sq / 2 - cx, sq / 2 - cy), img)
+        p.end()
+        r = encode_chat_image(crop, STICKER_SIDE)
+        if not r:
+            QMessageBox.warning(self, APP_NAME, "이모티콘으로 만들지 못했어요.")
+            return
+        if self.o.add_sticker_data(r[0]):
+            QMessageBox.information(self, APP_NAME, "내 이모티콘에 저장했어요. 대화창에서 보낼 수 있어요.")
+        else:
+            QMessageBox.information(self, APP_NAME, f"이모티콘은 {STICKER_MAX}개까지예요. 안 쓰는 걸 지워 주세요.")
+
+    def closeEvent(self, e):
+        if self.stop is not None:
+            self.stop.set()
+        self.o.doodles.pop(self.uid, None)
+        super().closeEvent(e)
 
 
 class GiftLogWindow(QDialog):
@@ -5212,6 +5978,18 @@ class Gomrami(QWidget):
         self.ftimer = QTimer(self)
         self.ftimer.setInterval(40)
         self.ftimer.timeout.connect(self._tick_fall)
+        self._np_busy, self._np_sent, self._np_sent_t = False, None, 0.0
+        self.np_timer = QTimer(self)
+        self.np_timer.timeout.connect(self._np_tick)
+        self.np_timer.start(10000)
+        self.usage = load_usage()
+        self._usage_dirty = 0
+        self.usage_timer = QTimer(self)
+        self.usage_timer.timeout.connect(self._usage_tick)
+        self.usage_timer.start(USAGE_STEP * 1000)
+        self._hide = None           # 숨바꼭질 중
+        self.doodles = {}           # 친구 uid → 같이 낙서장 창
+        self._doodle_sent, self._doodle_inv = {}, {}
         self.ptimer = QTimer(self)
         self.ptimer.setInterval(16)
         self.ptimer.timeout.connect(self._tick_particles)
@@ -5560,7 +6338,8 @@ class Gomrami(QWidget):
     def status_rect(self, s):
         """캐릭터 머리 위 작은 상태 메시지 칸 (말풍선이 떠 있으면 숨김)"""
         left = self.focus_left(s)
-        if (not s.status and left <= 0) or s.bubble_text or s.slot.isNull():
+        np_t = self.np_of(s)
+        if (not s.status and left <= 0 and not np_t) or s.bubble_text or s.slot.isNull() or s.hiding:
             return None, ""
         if s is getattr(self, "_hovering", None) and self.has_hover_info(s):   # 날씨 칸이 대신 뜸
             return None, ""
@@ -5570,6 +6349,9 @@ class Gomrami(QWidget):
             text = f"🔥 집중 {left // 60}:{left % 60:02d}"
         else:
             text = nl(s.status)
+        if np_t:                                                 # 지금 듣는 노래
+            np_s = np_t if len(np_t) <= NP_SHOW else np_t[:NP_SHOW - 1] + "…"
+            text = (text + "\n" if text else "") + "🎵 " + np_s
         br = fm.boundingRect(QRect(0, 0, int(maxw - 10), 2000), WRAP_FLAGS, text)
         w, h = br.width() + 10, br.height() + 4
         ir = s.image_rect()
@@ -5578,7 +6360,7 @@ class Gomrami(QWidget):
         return QRectF(x, y, w, h), text
 
     def zzz_rect(self, s):
-        if not s.sleeping or s.slot.isNull() or (s is not self.me and not s.online):
+        if not s.sleeping or s.slot.isNull() or s.hiding or (s is not self.me and not s.online):
             return None
         ir = s.image_rect()
         sz = s.size
@@ -5647,6 +6429,152 @@ class Gomrami(QWidget):
             else:
                 i += 1
 
+    # ---- 지금 듣는 노래 🎵
+    def _np_tick(self):
+        if not self.cfg.get("share_np", True) or sys.platform != "win32":
+            if self.me.np or self._np_sent:
+                self._on_np("")
+            return
+        if self._np_busy:
+            return
+        self._np_busy = True
+
+        def work():
+            try:
+                t = read_now_playing()
+            except Exception as e:
+                log(f"지금 듣는 노래 찾기 실패: {e}")
+                t = ""
+            self.bridge.event.emit("np_local", (t,))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_np(self, text):
+        self._np_busy = False
+        if not self.cfg.get("share_np", True):
+            text = ""
+        text = " ".join(str(text or "").split())[:NP_MAX]
+        if text != self.me.np:
+            self.me.np = text
+            self.update_mask()
+            self.update()
+        if self.net and (text != self._np_sent or (text and time.time() - self._np_sent_t > 240)):
+            self._np_sent, self._np_sent_t = text, time.time()
+            self.net.set_np(text)
+
+    def np_of(self, s):
+        if s is self.me:
+            return s.np
+        return s.np if s.online else ""
+
+    # ---- 프로그램 사용 시간 ⏱️
+    def _usage_tick(self):
+        if not self.cfg.get("track_usage", True) or not Win32.proc_ok:
+            return
+        try:
+            if Win32.idle_seconds() > USAGE_IDLE_S and not Win32.is_fullscreen(int(self.winId())):
+                return
+            path = Win32.foreground_exe()
+        except Exception:
+            return
+        if not path:
+            return
+        key = os.path.basename(path).lower()
+        if key in ("lockapp.exe",):
+            return
+        day = self.usage["days"].setdefault(datetime.date.today().isoformat(), {})
+        day[key] = day.get(key, 0) + USAGE_STEP
+        if key not in self.usage["names"]:
+            self.usage["names"][key] = Win32.file_description(path) or os.path.splitext(os.path.basename(path))[0]
+        self._usage_dirty += 1
+        if self._usage_dirty >= 12:                       # 1분마다 저장
+            self._usage_dirty = 0
+            save_usage(self.usage)
+
+    def show_usage(self):
+        save_usage(self.usage)
+        UsageWindow(self).exec()
+
+    # ---- 숨바꼭질 🙈
+    def start_hide(self, s):
+        if self._hide or s.slot.isNull() or s is self.me:
+            return
+        self.burst(s, ("💨", "💨"), 5)
+        s.hiding = True
+        self.update_mask()
+        self.update()
+        w = PeekWindow(self, s)
+        w.show()
+        self._hide = {"s": s, "w": w, "t0": time.monotonic()}
+        QTimer.singleShot(180000, lambda w=w: self._seek_end(w, False))   # 3분 지나면 스스로 나옴
+
+    def _seek_end(self, w, found):
+        h = self._hide
+        if not h or h["w"] is not w:
+            return
+        self._hide = None
+        w.timer.stop()
+        w.close()
+        w.deleteLater()
+        s = h["s"]
+        s.hiding = False
+        self.update_mask()
+        self.update()
+        self.burst(s, ("✨", "💫"), 5)
+        s.start_motion("happy", 1.0)
+        if not found:
+            s.set_bubble(self.line_of(s, "hidewin"), 3500)
+            return
+        secs = max(1, round(time.monotonic() - h["t0"]))
+        best = None
+        if s.uid:
+            fr = self.friendship(s.uid)
+            best = fr.get("seek_best") if isinstance(fr.get("seek_best"), (int, float)) else None
+            if best is None or secs < best:
+                fr["seek_best"] = secs
+            self.stat(s.uid, "seek")
+            self.add_friendship(s.uid, 1)
+        s.set_bubble(self.line_of(s, "caught"), 3000)
+        rec = " 🏆" if best is not None and secs < best else ""
+        self.me.set_bubble(self.line_of(self.me, "seek") + f"\n⏱️ {secs}초{rec}", 4000)
+        if self.net and s.uid:
+            self.net.send_event(s.uid, "seek", str(secs))
+
+    # ---- 같이 낙서장 ✏️
+    def open_doodle(self, s):
+        if not (self.net and s.uid):
+            return
+        if not self.net.ready:
+            self.me.set_bubble("아직 서버에 연결 중이에요", 2500)
+            return
+        w = self.doodles.get(s.uid)
+        if w is None:
+            w = DoodleWindow(self, s)
+            self.doodles[s.uid] = w
+        w.show()
+        w.raise_()
+        w.activateWindow()
+        if time.time() - self._doodle_sent.get(s.uid, 0) > 60:      # 친구 화면에 '같이 그리자' (1분에 한 번)
+            self._doodle_sent[s.uid] = time.time()
+            self.net.send_event(s.uid, "doodle")
+
+    def add_sticker_data(self, data):
+        names = list(self.cfg.get("stickers") or [])
+        name = hashlib.sha1(data).hexdigest()[:20] + (".png" if data[:4] == b"\x89PNG" else ".jpg")
+        if name not in names and len(names) >= STICKER_MAX:
+            return False
+        os.makedirs(STICKER_DIR, exist_ok=True)
+        with open(os.path.join(STICKER_DIR, name), "wb") as f:
+            f.write(data)
+        if name not in names:
+            names.append(name)
+        self.cfg["stickers"] = names
+        save_config(self.cfg)
+        for w in self.chats.values():
+            w._fill_stickers()
+        if self.net:
+            self.net.set_stickers(self.my_stickers_payload())
+        return True
+
     # ---- 명절 이벤트 🎄
     def event_hat(self):
         return EVENTS[self.event]["hat"] if self.event else ""
@@ -5699,7 +6627,7 @@ class Gomrami(QWidget):
         now = time.monotonic()
         dt = min(0.1, now - getattr(self, "_fall_last", now))
         self._fall_last = now
-        sps = {id(s): s for s in self.sprites() if not s.slot.isNull()}
+        sps = {id(s): s for s in self.sprites() if not s.slot.isNull() and not s.hiding}
         had = {q["sid"] for q in self.fall}
         alive, counts = [], {}
         for q in self.fall:
@@ -5762,7 +6690,7 @@ class Gomrami(QWidget):
 
     def event_badge_rect(self, s):
         """설날·추석: 머리 오른쪽 위 장식"""
-        if not self.event or not EVENTS[self.event]["badge"] or s.slot.isNull():
+        if not self.event or not EVENTS[self.event]["badge"] or s.slot.isNull() or s.hiding:
             return None
         ir = s.image_rect()
         sz = max(14.0, ir.width() * 0.34)
@@ -5939,7 +6867,7 @@ class Gomrami(QWidget):
         return bool(b) and b == self.today_mmdd()
 
     def cake_rect(self, s):
-        if s.slot.isNull() or not self.is_bday(s):
+        if s.slot.isNull() or s.hiding or not self.is_bday(s):
             return None
         ir = s.image_rect()
         sz = max(14.0, ir.width() * 0.38)
@@ -6003,6 +6931,8 @@ class Gomrami(QWidget):
             ("📌", "쪽지 붙이기", lambda s=s: self.send_note(s), on),
             ("👉", "콕 찌르기", lambda s=s: self._poke_from_menu(s), on),
             ("💞", "반응", lambda s=s: self._react_menu(s), on),
+            ("🙈", "숨바꼭질", lambda s=s: self.start_hide(s), not self._hide),
+            ("✏️", "같이 그리기", lambda s=s: self.open_doodle(s), bool(self.net and s.uid)),
         ]
         if self.event:                       # 명절 선물 상자 (친구가 꺼져 있어도 다음에 켜면 받음)
             ev = EVENTS[self.event]
@@ -7608,7 +8538,7 @@ class Gomrami(QWidget):
     # ---- 마우스 (클릭 = 뵤잉/콕, 끌기 = 위치 이동)
     def _sprite_at(self, pos):
         for s in reversed(self.sprites()):
-            if s.slot.contains(pos):
+            if s.slot.contains(pos) and not s.hiding:
                 return s
         return None
 
@@ -7634,6 +8564,13 @@ class Gomrami(QWidget):
                 if b.bubble_path is not None and b.bubble_path.contains(e.position()):
                     if b is self.me and self.alarm_active():
                         self.stop_alarm()
+                        return
+                    if b is not self.me and b.uid and time.time() - self._doodle_inv.get(b.uid, 0) < 600 \
+                            and (b.bubble_text or "").endswith("(누르면 같이 그리기)"):          # 같이 그리자 → 낙서장 열기
+                        self._doodle_inv.pop(b.uid, None)
+                        b.bubble_timer.stop()
+                        b.clear_bubble()
+                        self.open_doodle(b)
                         return
                     if b is self.me and (b.bubble_text or "").startswith(UPDATE_FAIL):      # 업데이트 실패 → 다운로드 페이지
                         b.bubble_timer.stop()
@@ -7811,6 +8748,7 @@ class Gomrami(QWidget):
                 ("😀", "감정표현", lambda: self._emote_menu(self.me), True),
                 ("❓", "오늘의 질문", self._qa_menu, bool(self.net)),
                 ("🎁", "선물 기록", self.show_gift_log, True),
+                ("⏱️", "사용 시간", self.show_usage, Win32.proc_ok),
                 ("🔔" if self.dnd_on() else "🔕", "방해금지 끄기" if self.dnd_on() else "방해금지", self._dnd_menu, True),
                 ("🔥", "집중 그만" if left > 0 else "집중 시작", (lambda: self.stop_focus()) if left > 0 else self.start_focus, True),
                 ("➕", "더보기", lambda: self._show_list_menu(s), True),
@@ -8345,6 +9283,11 @@ class Gomrami(QWidget):
 
     def _quit(self):
         self._unregister_hotkeys()
+        save_usage(self.usage)
+        for w in list(self.doodles.values()):
+            w.close()
+        if self._hide:
+            self._seek_end(self._hide["w"], False)
         if self.settings_win is not None and self.settings_win.isVisible():
             self.settings_win.close()          # 닫으면서 저장
         for w in list(self.chats.values()):
@@ -8476,6 +9419,21 @@ class Gomrami(QWidget):
             t.start(interval)
 
     def _on_net_event(self, name, args):
+        if name == "np_local":
+            self._on_np(args[0])
+            return
+        if name == "watch":
+            tag, ev, path, data = args
+            if tag.startswith("doodle:"):
+                w = self.doodles.get(tag[7:])
+                if w is not None:
+                    w.on_remote(ev, path, data)
+            return
+        if name == "doodle_mine":
+            w = self.doodles.get(args[0])
+            if w is not None:
+                w.load_mine(args[1])
+            return
         if name == "auth":
             uid, rt = args
             self.cfg["uid"], self.cfg["refresh_token"] = uid, rt
@@ -8531,6 +9489,7 @@ class Gomrami(QWidget):
                 self.greet(s)                    # 꺼져 있던 친구가 켬 (알림을 놓쳤을 때)
             s.online = info["online"]
             s.status = info.get("status") or ""
+            s.np = info.get("np") or ""
             s.wx = info.get("wx")
             s.bday = info.get("bday") or ""
             s.focus_end = info.get("focus") or 0
@@ -8726,6 +9685,23 @@ class Gomrami(QWidget):
                         gid, _sep, oline = str(m.get("text") or "").partition("|")
                         if re.fullmatch(r"[a-z0-9]{6}", gid):
                             self._gift_opened(f, gid, s, oline.strip()[:53] if self._fresh(m, 60000) else "")
+                    elif ev == "seek":                                 # 친구가 숨바꼭질로 내 캐릭터를 찾음
+                        if self._fresh(m, 60000):
+                            secs = str(m.get("text") or "")[:6]
+                            self.show_emote(s, "🙈", 2.5)
+                            s.set_bubble(self.line_of(s, "seek") + (f"\n⏱️ {secs}초" if secs.isdigit() else ""), 4000, queue=True)
+                            self.me.set_bubble(self.line_of(self.me, "caught"), 3000, queue=True)
+                    elif ev == "doodle":                               # 친구가 같이 그리자고 함
+                        if self._fresh(m, 120000) and s.uid not in self.doodles:
+                            self._doodle_inv[f] = time.time()
+                            self.show_emote(s, "✏️", 2.5)
+                            s.set_bubble(self.line_of(s, "doodle") + "\n(누르면 같이 그리기)", 15000, queue=True)
+                    elif ev == "doodle_clear":                         # 친구가 낙서장을 모두 지움 → 내 그림도
+                        if self.net:
+                            self.net.doodle_clear(f)
+                        w = self.doodles.get(f)
+                        if w is not None:
+                            w.clear_mine()
                     elif ev in ("hug", "scare", "snow", "pinch", "hands", "yawn", "clap"):   # 친구의 반응
                         if self._fresh(m, 15000):
                             self._react_anim(ev, s, self.me)

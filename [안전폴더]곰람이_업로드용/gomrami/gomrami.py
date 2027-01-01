@@ -58,7 +58,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.57"
+APP_VERSION = "1.0.62"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -4804,49 +4804,141 @@ class PeekWindow(QWidget):
             self.o._seek_end(self, False)
 
 
-DOODLE_COLORS = ("#222222", "#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#ff80ab", "#8d6e63")
-DOODLE_ERASE = "#ffffff"
-DOODLE_WIDTHS = ((5, "가늘게"), (12, "보통"), (28, "굵게"))
+DOODLE_COLORS = ("#000000", "#555555", "#999999", "#ffffff", "#8d6e63", "#5d4037", "#ffd7ba", "#b71c1c", "#e53935", "#ff80ab",
+                 "#fb8c00", "#fdd835", "#c0ca33", "#43a047", "#1b5e20", "#00acc1", "#81d4fa", "#1e88e5", "#1a237e", "#8e24aa")
+DOODLE_ERASE = "#ffffff"          # 1.0.58까지의 지우개 색 (예전 그림 읽기용)
 DOODLE_MAX_PTS = 300
+DOODLE_LAYERS = 4
+DOODLE_TEXT_MAX = 200
+DOODLE_TOOLS = (("pen", "펜"), ("pencil", "연필"), ("brush", "붓"), ("marker", "마커"), ("line", "선 지우개"),
+                ("erase", "정밀 지우개"), ("rect", "영역 지우개"), ("text", "글자"))
 
 
 def parse_stroke(v):
-    """서버에 저장된 선 하나 → {"c", "w", "p": [(x, y)], "t"} (이상하면 None)"""
-    if not isinstance(v, dict) or not isinstance(v.get("p"), str):
+    """서버에 저장된 항목 하나 → dict (상대가 보낸 값이므로 전부 범위 확인)"""
+    if not isinstance(v, dict):
         return None
-    c = v.get("c") if isinstance(v.get("c"), str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v.get("c") or "") else "#222222"
-    w = v.get("w") if isinstance(v.get("w"), (int, float)) and not isinstance(v.get("w"), bool) else 12
+
+    def num(k, lo, hi, d):
+        x = v.get(k)
+        return max(lo, min(hi, int(x))) if isinstance(x, (int, float)) and not isinstance(x, bool) and x == x and abs(x) < 1e15 else d
+    t = v.get("t") if isinstance(v.get("t"), (int, float)) else 0
+    b = v.get("b") if v.get("b") in ("pen", "pencil", "brush", "marker", "erase", "rect", "text", "del") else "pen"
+    i = str(v.get("i") or "")[:16]
+    if b == "del":
+        return {"b": b, "ids": str(v.get("ids") or "")[:4000].split(","), "t": t, "i": i}
+    if not isinstance(v.get("p"), str):
+        return None
     pts = []
     for tok in v["p"].split()[:DOODLE_MAX_PTS]:
-        a, _sep, b = tok.partition(",")
         try:
-            pts.append((max(0, min(1000, int(a))), max(0, min(1000, int(b)))))
-        except ValueError:
+            a = [int(x) for x in tok.split(",")]
+            pts.append((max(-500, min(1500, a[0])), max(-500, min(1500, a[1])), max(1, min(100, a[2] if len(a) > 2 else 100))))
+        except (ValueError, IndexError):
             continue
     if not pts:
         return None
-    t = v.get("t") if isinstance(v.get("t"), (int, float)) else 0
-    return {"c": c, "w": max(1, min(60, int(w))), "p": pts, "t": t}
+    c = v.get("c") if isinstance(v.get("c"), str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v["c"]) else "#000000"
+    if "b" not in v and c == DOODLE_ERASE:
+        b = "erase"
+    return {"b": b, "c": c, "w": num("w", 1, 200, 12), "a": num("a", 5, 100, 100), "l": num("l", 0, DOODLE_LAYERS - 1, 0),
+            "p": pts, "t": t, "i": i, "tx": str(v.get("tx") or "")[:DOODLE_TEXT_MAX], "f": str(v.get("f") or "")[:60],
+            "o": num("o", 0, 1, 0), "bd": num("bd", 0, 1, 0)}
 
 
-def paint_strokes(p, strokes, side, erase_clear=False):
-    sc = side / 1000.0
-    for st in strokes:
-        if st["c"] == DOODLE_ERASE and erase_clear:
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-        pen = QPen(QColor(st["c"]), max(1.0, st["w"] * sc), Qt.PenStyle.SolidLine,
-                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        pts = st["p"]
-        if len(pts) == 1:
-            p.drawPoint(QPointF(pts[0][0] * sc, pts[0][1] * sc))
+def doodle_text_path(st, sc):
+    f = QFont(st["f"] or "Malgun Gothic")
+    f.setPixelSize(max(4, int(st["w"] * sc)))
+    f.setBold(bool(st["bd"]))
+    path = QPainterPath()
+    x, y = st["p"][0][0] * sc, st["p"][0][1] * sc
+    for n, line in enumerate(st["tx"].split("\n")):
+        path.addText(x, y + n * f.pixelSize() * 1.25, f, line)
+    return path
+
+
+_doodle_grain = []
+
+
+def doodle_grain():
+    """연필 질감 (구멍 난 무늬)"""
+    if not _doodle_grain:
+        rnd = random.Random(7)
+        img = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
+        for x in range(64):
+            for y in range(64):
+                img.setPixelColor(x, y, QColor(0, 0, 0, rnd.choice((30, 110, 200, 255, 255))))
+        _doodle_grain.append(img)
+    return _doodle_grain[0]
+
+
+def paint_stroke(img, st, side):
+    """레이어 이미지 하나에 항목 하나를 그림"""
+    sc, b = side / 1000.0, st["b"]
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pts = [(x * sc, y * sc, pr / 100.0) for x, y, pr in st["p"]]
+    if len(pts) == 1:
+        pts = pts + [(pts[0][0] + 0.01, pts[0][1], pts[0][2])]
+    path = QPainterPath(QPointF(pts[0][0], pts[0][1]))
+    for x, y, _pr in pts[1:]:
+        path.lineTo(x, y)
+    round_cap, join = Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin
+    if b == "rect":
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        p.fillRect(QRectF(QPointF(*pts[0][:2]), QPointF(*pts[-1][:2])).normalized(), Qt.GlobalColor.black)
+    elif b == "erase":
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+        p.setPen(QPen(QColor(0, 0, 0, st["a"] * 255 // 100), max(1.0, st["w"] * sc), Qt.PenStyle.SolidLine, round_cap, join))
+        p.drawPath(path)
+    else:
+        tmp = QImage(img.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        tmp.fill(Qt.GlobalColor.transparent)
+        q = QPainter(tmp)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        col, w, factor = QColor(st["c"]), st["w"] * sc, 1.0
+        if b == "text":
+            tp = doodle_text_path(st, sc)
+            if st["o"]:                                     # 식자용 테두리
+                edge = QColor("#000000" if col.lightness() > 160 else "#ffffff")
+                q.strokePath(tp, QPen(edge, max(2.0, w * 0.18), Qt.PenStyle.SolidLine, round_cap, join))
+            q.fillPath(tp, col)
+        elif b == "marker":
+            q.strokePath(path, QPen(col, max(1.0, w * 1.6), Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap, join))
+            factor = 0.45
         else:
-            path = QPainterPath(QPointF(pts[0][0] * sc, pts[0][1] * sc))
-            for x, y in pts[1:]:
-                path.lineTo(QPointF(x * sc, y * sc))
-            p.drawPath(path)
-        if st["c"] == DOODLE_ERASE and erase_clear:
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            n = len(pts)
+            for k in range(1, n):
+                pr = (pts[k - 1][2] + pts[k][2]) / 2
+                if b == "brush":
+                    width = w * (0.1 + 1.6 * pr) * min(1.0, 0.25 + k / 5, 0.25 + (n - k) / 5)   # 끝이 가늘어짐
+                elif b == "pencil":
+                    width = w * (0.3 + 0.4 * pr)
+                else:
+                    width = w * (0.15 + 0.85 * pr)
+                q.setPen(QPen(col, max(1.0, width), Qt.PenStyle.SolidLine, round_cap, join))
+                q.drawLine(QPointF(*pts[k - 1][:2]), QPointF(*pts[k][:2]))
+            if b == "pencil":
+                q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                k = max(1.0, img.width() / DoodleCanvas.SIDE)
+                q.scale(k, k)
+                q.drawTiledPixmap(QRect(0, 0, int(img.width() / k) + 1, int(img.height() / k) + 1), QPixmap.fromImage(doodle_grain()))
+                factor = 0.9
+        q.end()
+        p.setOpacity(st["a"] / 100.0 * factor)
+        p.drawImage(0, 0, tmp)
+    p.end()
+
+
+def doodle_layers(strokes, side):
+    imgs = []
+    for _ in range(DOODLE_LAYERS):
+        img = QImage(side, side, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        imgs.append(img)
+    for st in strokes:
+        paint_stroke(imgs[st["l"]], st, side)
+    return imgs
 
 
 class DoodleCanvas(QWidget):
@@ -4854,149 +4946,301 @@ class DoodleCanvas(QWidget):
 
     def __init__(self, win):
         super().__init__(win)
-        self.win = win
+        self.win, self.cache, self.drag = win, None, None
         self.setFixedSize(self.SIDE, self.SIDE)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
-    def _pt(self, e):
-        pos = e.position()
-        return (max(0, min(1000, int(pos.x() / self.SIDE * 1000))), max(0, min(1000, int(pos.y() / self.SIDE * 1000))))
+    def refresh(self):
+        self.cache = None
+        self.update()
 
     def paintEvent(self, _e):
+        if self.cache is None:
+            self.cache = doodle_layers(self.win.all_strokes(), self.SIDE)
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), QColor("#ffffff"))
-        strokes = self.win.all_strokes()
-        if self.win.cur:
-            strokes = strokes + [self.win.cur]
-        paint_strokes(p, strokes, self.SIDE)
+        cur = self.win.cur
+        for n, img in enumerate(self.cache):
+            if not self.win.layer_on[n].isChecked():
+                continue
+            if cur and cur["l"] == n:
+                img = img.copy()
+                paint_stroke(img, cur, self.SIDE)
+            p.drawImage(0, 0, img)
         p.setPen(QPen(QColor("#ddd6cc"), 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(QRectF(0.5, 0.5, self.SIDE - 1, self.SIDE - 1))
+
+    def _pt(self, pos, pr):
+        k = 1000.0 / self.SIDE
+        return (max(0, min(1000, int(pos.x() * k))), max(0, min(1000, int(pos.y() * k))), max(1, min(100, int(pr * 100))))
+
+    def press(self, pt):
+        w = self.win
+        if not w.layer_on[w.layer].isChecked():
+            w.layer_on[w.layer].setChecked(True)
+        if w.tool == "line":
+            w.cur, self.drag = None, set()
+            self.move(pt)
+        elif w.tool == "text":
+            hit = next((s for s in reversed(w.all_strokes()) if s["b"] == "text" and s["l"] == w.layer
+                        and doodle_text_path(s, 1.0).boundingRect().contains(pt[0], pt[1])), None)
+            self.drag = (hit, pt, pt)
+        else:
+            w.cur = w.new_stroke(pt)
+            self.update()
+
+    def move(self, pt):
+        w = self.win
+        if w.tool == "line" and isinstance(self.drag, set):
+            r = w.sizes["line"] / 2
+            for s in w.all_strokes():
+                if s["l"] != w.layer or s["b"] in ("erase", "rect"):
+                    continue
+                if s["b"] == "text":
+                    hit = doodle_text_path(s, 1.0).boundingRect().adjusted(-r, -r, r, r).contains(pt[0], pt[1])
+                else:
+                    hit, pts = False, s["p"]
+                    for a, b in zip(pts, pts[1:] or pts):
+                        dx, dy = b[0] - a[0], b[1] - a[1]
+                        u = max(0, min(1, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / ((dx * dx + dy * dy) or 1)))
+                        if math.hypot(pt[0] - a[0] - u * dx, pt[1] - a[1] - u * dy) <= r + s["w"] / 2:
+                            hit = True
+                            break
+                if hit:
+                    self.drag.add(s["i"])
+                    w.hidden.add(s["i"])
+                    self.refresh()
+        elif w.tool == "text" and isinstance(self.drag, tuple):
+            hit, start, _ = self.drag
+            self.drag = (hit, start, pt)
+            if hit:
+                w.cur = dict(hit, p=[(hit["p"][0][0] + pt[0] - start[0], hit["p"][0][1] + pt[1] - start[1], 100)])
+                self.update()
+        elif w.cur:
+            cur = w.cur
+            if cur["b"] == "rect":
+                cur["p"] = [cur["p"][0], pt]
+            elif abs(pt[0] - cur["p"][-1][0]) + abs(pt[1] - cur["p"][-1][1]) >= 3:
+                cur["p"].append(pt)
+                if len(cur["p"]) >= DOODLE_MAX_PTS:          # 너무 길면 나눠서 올림
+                    w.finish_stroke()
+                    w.cur = w.new_stroke(pt)
+            self.update()
+
+    def release(self):
+        w, drag, self.drag = self.win, self.drag, None
+        if isinstance(drag, set):
+            if drag:
+                w.delete_ids(drag)
+        elif isinstance(drag, tuple):
+            hit, start, end = drag
+            w.cur = None
+            if hit and abs(end[0] - start[0]) + abs(end[1] - start[1]) >= 8:      # 끌기 = 글자 옮기기
+                w.delete_ids({hit["i"]})
+                w.add(dict(hit, i=w.new_id(), p=[(hit["p"][0][0] + end[0] - start[0], hit["p"][0][1] + end[1] - start[1], 100)]))
+            else:
+                tx, ok = QInputDialog.getMultiLineText(w, "글자", "넣을 글자 (최대 200자)", hit["tx"] if hit else "")
+                tx = tx.strip()[:DOODLE_TEXT_MAX]
+                if ok and hit and tx != hit["tx"]:
+                    w.delete_ids({hit["i"]})
+                    if tx:
+                        w.add(dict(hit, i=w.new_id(), tx=tx))
+                elif ok and tx and not hit:
+                    w.add(dict(w.new_stroke(start), tx=tx))
+        elif w.cur:
+            w.finish_stroke()
+        self.update()
+
+    def tabletEvent(self, e):                                # 펜 태블릿: 필압
+        t, pt = e.type(), self._pt(e.position(), e.pressure())
+        if t == QEvent.Type.TabletPress:
+            self.press(pt)
+        elif t == QEvent.Type.TabletMove and e.buttons():
+            self.move(pt)
+        elif t == QEvent.Type.TabletRelease:
+            self.release()
+        e.accept()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
-            self.win.cur = {"c": self.win.color, "w": self.win.pen_w, "p": [self._pt(e)], "t": 0}
-            self.update()
+            self.press(self._pt(e.position(), 0.6))
 
     def mouseMoveEvent(self, e):
-        cur = self.win.cur
-        if cur is None:
-            return
-        x, y = self._pt(e)
-        lx, ly = cur["p"][-1]
-        if abs(x - lx) + abs(y - ly) >= 4:
-            cur["p"].append((x, y))
-            if len(cur["p"]) >= DOODLE_MAX_PTS:            # 너무 길면 나눠서 올림
-                self.win.finish_stroke()
-                self.win.cur = {"c": cur["c"], "w": cur["w"], "p": [(x, y)], "t": 0}
-            self.update()
+        if e.buttons() & Qt.MouseButton.LeftButton:
+            self.move(self._pt(e.position(), 0.6))
 
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and self.win.cur is not None:
-            self.win.finish_stroke()
-            self.update()
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.release()
 
 
 class DoodleWindow(QWidget):
-    """친구랑 같이 낙서장 (서로 그린 선이 바로 보임)"""
+    """친구랑 같이 낙서장 (서로 그린 것이 바로 보임)"""
 
     def __init__(self, owner, s):
+        from PySide6.QtWidgets import QFontComboBox
         super().__init__(None)
         self.o, self.s, self.uid = owner, s, s.uid
         self.setWindowTitle(f"✏️ {s.name}랑 같이 그리기")
         self.setStyleSheet("QWidget { background: #f4f1ec; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; }"
-                           " QToolButton { border: 2px solid transparent; border-radius: 13px; }"
-                           " QToolButton:checked { border: 2px solid #5a4a3a; }")
-        self.mine, self.theirs, self.cur = {}, {}, None
-        self._n = 0
-        self.color, self.pen_w = DOODLE_COLORS[0], DOODLE_WIDTHS[1][0]
+                           " QPushButton:checked { background: #5a4a3a; color: #ffffff; }")
+        self.mine, self.theirs, self.cur, self.hidden = {}, {}, None, set()
+        self._n, self.color, self.tool, self.layer = 0, "#000000", "pen", 0
+        self.sizes = {"pen": 8, "pencil": 8, "brush": 20, "marker": 24, "line": 16, "erase": 30, "rect": 10, "text": 60}
         lay = QVBoxLayout(self)
+        self.layer_on = []
         self.canvas = DoodleCanvas(self)
         lay.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignHCenter)
-        cols = QHBoxLayout()
-        self.color_btns = []
-        for c in DOODLE_COLORS + (DOODLE_ERASE,):
-            b = QToolButton()
-            b.setCheckable(True)
-            b.setFixedSize(26, 26)
-            if c == DOODLE_ERASE:
-                b.setText("🧽")
-                b.setToolTip("지우개")
-            else:
-                b.setStyleSheet(f"QToolButton {{ background: {c}; }}")
-            b.clicked.connect(lambda _=False, c=c: self._pick_color(c))
-            cols.addWidget(b)
-            self.color_btns.append((c, b))
-        lay.addLayout(cols)
-        ws = QHBoxLayout()
-        self.w_btns = []
-        for w, label in DOODLE_WIDTHS:
-            b = QPushButton(label)
-            b.setCheckable(True)
+
+        def button(box, text, fn, *pos):
+            b = QPushButton(text)
             b.setObjectName("light")
-            b.clicked.connect(lambda _=False, w=w: self._pick_width(w))
-            ws.addWidget(b)
-            self.w_btns.append((w, b))
-        lay.addLayout(ws)
+            b.clicked.connect(lambda _=False: fn())
+            box.addWidget(b, *pos)
+            return b
+        grid = QGridLayout()
+        self.tool_btns = {}
+        for n, (key, label) in enumerate(DOODLE_TOOLS):
+            b = button(grid, label, lambda k=key: self._pick_tool(k), n // 4, n % 4)
+            b.setCheckable(True)
+            self.tool_btns[key] = b
+        lay.addLayout(grid)
+        colors = QGridLayout()
+        for n, c in enumerate(DOODLE_COLORS):
+            b = button(colors, "", lambda c=c: self._pick_color(c), n // 10, n % 10)
+            b.setStyleSheet(f"background: {c}; border: 1px solid #b0a69a; min-width: 18px; min-height: 18px; padding: 0;")
+        lay.addLayout(colors)
+        self.custom = button(lay, "다른 색 고르기", self._custom_color)
+        self.size_s, self.size_l = QSlider(Qt.Orientation.Horizontal), QLabel()
+        self.alpha_s, self.alpha_l = QSlider(Qt.Orientation.Horizontal), QLabel()
+        self.alpha_s.setRange(5, 100)
+        self.alpha_s.setValue(100)
+        for name, sl, val in (("굵기·크기", self.size_s, self.size_l), ("불투명도", self.alpha_s, self.alpha_l)):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(name))
+            row.addWidget(sl, 1)
+            val.setFixedWidth(34)
+            row.addWidget(val)
+            lay.addLayout(row)
+        self.size_s.valueChanged.connect(self._size_changed)
+        self.alpha_s.valueChanged.connect(lambda v: self.alpha_l.setText(f"{v}%"))
+        self.alpha_l.setText("100%")
         row = QHBoxLayout()
-        clr = QPushButton("모두 지우기")
-        clr.setObjectName("light")
-        clr.clicked.connect(self._clear_all)
-        save = QPushButton("이모티콘으로 저장")
-        save.setObjectName("light")
-        save.clicked.connect(self._save_sticker)
-        close = QPushButton("닫기")
-        close.clicked.connect(self.close)
-        row.addWidget(clr)
-        row.addWidget(save)
-        row.addStretch(1)
-        row.addWidget(close)
+        self.font_box = QFontComboBox()
+        self.font_box.setCurrentFont(QFont("Malgun Gothic"))
+        self.bold, self.outline = QCheckBox("굵게"), QCheckBox("테두리")
+        row.addWidget(self.font_box, 1)
+        row.addWidget(self.bold)
+        row.addWidget(self.outline)
         lay.addLayout(row)
-        hint = QLabel("친구도 이 창을 열면 서로 그리는 게 바로 보여요. 그림은 닫아도 남아 있어요.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #9a8f82; font-size: 8pt;")
-        lay.addWidget(hint)
-        self._pick_color(self.color)
-        self._pick_width(self.pen_w)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("레이어"))
+        self.layer_box = QComboBox()
+        self.layer_box.addItems([f"{n + 1}번" for n in range(DOODLE_LAYERS)])
+        self.layer_box.currentIndexChanged.connect(lambda n: setattr(self, "layer", n))
+        row.addWidget(self.layer_box)
+        row.addWidget(QLabel("보기"))
+        for n in range(DOODLE_LAYERS):
+            c = QCheckBox(str(n + 1))
+            c.setChecked(True)
+            c.toggled.connect(lambda _=False: self.canvas.update())
+            row.addWidget(c)
+            self.layer_on.append(c)
+        button(row, "레이어 비우기", self._clear_layer)
+        lay.addLayout(row)
+        row = QHBoxLayout()
+        button(row, "모두 지우기", self._clear_all)
+        button(row, "이모티콘으로 저장", self._save_sticker)
+        button(row, "이미지 저장", self._save_image)
+        row.addStretch(1)
+        button(row, "닫기", self.close)
+        lay.addLayout(row)
+        self._pick_tool("pen")
         self.stop = None
         net = owner.net
         if net and net.ready and self.uid:
             self.stop = net.watch(f"users/{self.uid}/doodle/{net.uid}", "doodle:" + self.uid)
             net.doodle_load(self.uid)
 
+    def _pick_tool(self, tool):
+        self.tool = tool
+        for k, b in self.tool_btns.items():
+            b.setChecked(k == tool)
+        v = self.sizes[tool]
+        self.size_s.blockSignals(True)
+        self.size_s.setRange(1, 200)
+        self.size_s.setValue(v)
+        self.size_s.blockSignals(False)
+        self.size_l.setText(str(v))
+
+    def _size_changed(self, v):
+        self.sizes[self.tool] = v
+        self.size_l.setText(str(v))
+
     def _pick_color(self, c):
         self.color = c
-        for cc, b in self.color_btns:
-            b.setChecked(cc == c)
-        if c == DOODLE_ERASE:
-            self._pick_width(DOODLE_WIDTHS[2][0])
+        self.custom.setStyleSheet(f"border-bottom: 5px solid {c};")
+        if self.tool in ("line", "erase", "rect"):
+            self._pick_tool("pen")
 
-    def _pick_width(self, w):
-        self.pen_w = w
-        for ww, b in self.w_btns:
-            b.setChecked(ww == w)
+    def _custom_color(self):
+        c = QColorDialog.getColor(QColor(self.color), self, "색 고르기")
+        if c.isValid():
+            self._pick_color(c.name())
+
+    def new_id(self):
+        return os.urandom(5).hex()
+
+    def new_stroke(self, pt):
+        return {"b": self.tool, "c": self.color, "w": self.sizes[self.tool], "a": self.alpha_s.value(), "l": self.layer,
+                "p": [pt], "t": 0, "i": self.new_id(), "tx": "", "f": self.font_box.currentFont().family()[:60],
+                "o": int(self.outline.isChecked()), "bd": int(self.bold.isChecked())}
 
     def all_strokes(self):
-        return sorted(list(self.mine.values()) + list(self.theirs.values()), key=lambda st: st["t"] or 0)
+        """지워진 것을 뺀, 그려진 순서대로의 목록"""
+        items = {}
+        hidden = set(self.hidden)
+        for src in (self.mine, self.theirs):
+            for k, st in src.items():
+                if st["b"] == "del":
+                    hidden.update(st["ids"])
+                else:
+                    items[st["i"] or k] = dict(st, i=st["i"] or k)
+        return sorted((s for i, s in items.items() if i not in hidden), key=lambda s: s["t"] or 0)
 
-    def finish_stroke(self):
-        st, self.cur = self.cur, None
-        if not st or not st["p"]:
-            return
+    def add(self, st):
+        """내 항목 추가 + 서버에 올리기"""
         net = self.o.net
         st["t"] = net._now_server_ms() if net else time.time() * 1000
         self._n += 1
         self.mine[f"~{self._n}"] = st
         if net and self.uid:
-            net.doodle_add(self.uid, {"c": st["c"], "w": st["w"], "p": " ".join(f"{x},{y}" for x, y in st["p"])})
+            if st["b"] == "del":
+                data = {"b": "del", "ids": ",".join(st["ids"])}
+            else:
+                data = {k: st[k] for k in ("b", "c", "w", "a", "l", "i")}
+                data["p"] = " ".join(f"{x},{y},{pr}" for x, y, pr in st["p"])
+                if st["b"] == "text":
+                    data.update({k: st[k] for k in ("tx", "f", "o", "bd")})
+            net.doodle_add(self.uid, data)
+        self.canvas.refresh()
+
+    def delete_ids(self, ids):
+        ids = list(ids)
+        for k in range(0, len(ids), 200):
+            self.add({"b": "del", "ids": ids[k:k + 200], "i": ""})
+
+    def finish_stroke(self):
+        st, self.cur = self.cur, None
+        if st:
+            self.add(st)
 
     def load_mine(self, d):
         for k, v in d.items():
             st = parse_stroke(v)
             if st:
                 self.mine[k] = st
-        self.canvas.update()
+        self.canvas.refresh()
 
     def on_remote(self, event, path, data):
         """친구 그림이 바뀜 (실시간)"""
@@ -5004,67 +5248,90 @@ class DoodleWindow(QWidget):
         if not parts:
             if event == "put":
                 self.theirs = {}
-            for k, v in (data or {}).items() if isinstance(data, dict) else ():
-                st = parse_stroke(v)
-                if st:
-                    self.theirs[k] = st
-                else:
-                    self.theirs.pop(k, None)
+            items = data.items() if isinstance(data, dict) else ()
         elif len(parts) == 1:
-            st = parse_stroke(data)
+            items = ((parts[0], data),)
+        else:
+            return
+        for k, v in items:
+            st = parse_stroke(v)
             if st:
-                self.theirs[parts[0]] = st
+                self.theirs[k] = st
             else:
-                self.theirs.pop(parts[0], None)
-        self.canvas.update()
+                self.theirs.pop(k, None)
+        self.canvas.refresh()
 
     def clear_mine(self):
-        self.mine = {}
-        self.canvas.update()
+        self.mine, self.hidden = {}, set()
+        self.canvas.refresh()
+
+    def _ask(self, text):
+        return QMessageBox.question(self, APP_NAME, text) == QMessageBox.StandardButton.Yes
+
+    def _clear_layer(self):
+        ids = {s["i"] for s in self.all_strokes() if s["l"] == self.layer}
+        if ids and self._ask(f"{self.layer + 1}번 레이어를 비울까요? 친구 화면에서도 지워져요."):
+            self.delete_ids(ids)
 
     def _clear_all(self):
-        if QMessageBox.question(self, APP_NAME, "그림을 모두 지울까요? 친구 쪽 그림도 지워져요.") != QMessageBox.StandardButton.Yes:
+        if not self._ask("그림을 모두 지울까요? 친구 쪽 그림도 지워져요."):
             return
-        self.mine, self.theirs = {}, {}
+        self.theirs = {}
         net = self.o.net
         if net and self.uid:
             net.doodle_clear(self.uid)
             net.send_event(self.uid, "doodle_clear")
-        self.canvas.update()
+        self.clear_mine()
+
+    def _save_image(self):
+        """보이는 레이어를 흰 배경 PNG 파일로 저장"""
+        name = f"낙서_{datetime.datetime.now():%Y%m%d_%H%M%S}.png"
+        folder = os.path.join(os.path.expanduser("~"), "Pictures")
+        if not os.path.isdir(folder):
+            folder = os.path.expanduser("~")
+        path, _ = QFileDialog.getSaveFileName(self, "이미지 저장", os.path.join(folder, name), "PNG 이미지 (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        side = 1080
+        img = QImage(side, side, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(QColor("#ffffff"))
+        p = QPainter(img)
+        for n, layer in enumerate(doodle_layers(self.all_strokes(), side)):
+            if self.layer_on[n].isChecked():
+                p.drawImage(0, 0, layer)
+        p.end()
+        if img.save(path, "PNG"):
+            QMessageBox.information(self, APP_NAME, "이미지를 저장했어요.")
+        else:
+            QMessageBox.warning(self, APP_NAME, "저장하지 못했어요. 다른 폴더를 골라 주세요.")
 
     def _save_sticker(self):
-        strokes = self.all_strokes()
-        if not strokes:
-            QMessageBox.information(self, APP_NAME, "아직 그린 게 없어요.")
-            return
-        xs = [x for st in strokes if st["c"] != DOODLE_ERASE for x, _y in st["p"]]
-        ys = [y for st in strokes if st["c"] != DOODLE_ERASE for _x, y in st["p"]]
-        if not xs:
-            QMessageBox.information(self, APP_NAME, "아직 그린 게 없어요.")
-            return
         side = 512
         img = QImage(side, side, QImage.Format.Format_ARGB32_Premultiplied)
         img.fill(Qt.GlobalColor.transparent)
         p = QPainter(img)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_strokes(p, strokes, side, erase_clear=True)
+        for n, layer in enumerate(doodle_layers(self.all_strokes(), side)):
+            if self.layer_on[n].isChecked():
+                p.drawImage(0, 0, layer)
         p.end()
-        pad = 40
-        sc = side / 1000.0
-        x0, x1 = max(0, int(min(xs) * sc) - pad), min(side, int(max(xs) * sc) + pad)
-        y0, y1 = max(0, int(min(ys) * sc) - pad), min(side, int(max(ys) * sc) + pad)
+        used = [(x, y) for x in range(0, side, 3) for y in range(0, side, 3) if img.pixelColor(x, y).alpha() > 8]
+        if not used:
+            QMessageBox.information(self, APP_NAME, "아직 그린 게 없어요.")
+            return
+        xs, ys = [x for x, _ in used], [y for _, y in used]
+        x0, x1, y0, y1 = min(xs) - 12, max(xs) + 12, min(ys) - 12, max(ys) + 12
         sq = max(x1 - x0, y1 - y0)
-        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         crop = QImage(sq, sq, QImage.Format.Format_ARGB32_Premultiplied)
         crop.fill(Qt.GlobalColor.transparent)
         p = QPainter(crop)
-        p.drawImage(QPointF(sq / 2 - cx, sq / 2 - cy), img)
+        p.drawImage(QPointF((sq - x0 - x1) / 2, (sq - y0 - y1) / 2), img)
         p.end()
         r = encode_chat_image(crop, STICKER_SIDE)
         if not r:
             QMessageBox.warning(self, APP_NAME, "이모티콘으로 만들지 못했어요.")
-            return
-        if self.o.add_sticker_data(r[0]):
+        elif self.o.add_sticker_data(r[0]):
             QMessageBox.information(self, APP_NAME, "내 이모티콘에 저장했어요. 대화창에서 보낼 수 있어요.")
         else:
             QMessageBox.information(self, APP_NAME, f"이모티콘은 {STICKER_MAX}개까지예요. 안 쓰는 걸 지워 주세요.")
@@ -5452,10 +5719,15 @@ class ChatWindow(QWidget):
         row.addWidget(gal)
         row.addWidget(sch)
         row.addWidget(pic)
-        row.addWidget(self.input, 1)
+        row.addStretch(1)
         row.addWidget(self.count)
-        row.addWidget(btn)
-        lay.addLayout(row)
+        lay.addLayout(row)                     # 버튼 줄
+        send_row = QHBoxLayout()               # 입력칸은 한 줄을 넓게 씀
+        self.input.setMinimumHeight(38)
+        btn.setMinimumHeight(38)
+        send_row.addWidget(self.input, 1)
+        send_row.addWidget(btn)
+        lay.addLayout(send_row)
 
     def _on_scroll(self, v):
         if not self._refreshing and time.monotonic() >= self._settle_until:   # 다시 그리는 중·연 직후 움직임은 무시
@@ -6268,33 +6540,67 @@ class Gomrami(QWidget):
         need = max([0] + [fm.boundingRect(QRect(0, 0, BUBBLE_W, 4000), TEXT_FLAGS, b.bubble_text).height() + 34
                           for b in self.sprites() if b.bubble_text])
         H = max(self.BUBBLE_AREA, need) + int(max([my] + [s.size for s in friends]) * 1.3) + 4
-        self.setFixedSize(W, H)
-        gx, gy, gw, gh = a["g"]
-        cx = a["cx"]
-        if a["ltr"]:
-            win_x = cx - my / 2 + lo - self.MARGIN
-        else:
-            win_x = cx - my / 2 + hi + self.MARGIN - W
-        win_x = int(round(max(gx, min(gx + gw - W, win_x))))
-        oy = int(self.cfg.get("offset_y") or 0)
-        win_y = int(round(a["line"] + oy)) if self.flipped else int(round(a["line"] - oy - H))
+        for _attempt in range(3):               # 말풍선·상태 칸이 위로 쌓여 넘치면 창을 키움
+            self.setFixedSize(W, H)
+            gx, gy, gw, gh = a["g"]
+            cx = a["cx"]
+            if a["ltr"]:
+                win_x = cx - my / 2 + lo - self.MARGIN
+            else:
+                win_x = cx - my / 2 + hi + self.MARGIN - W
+            win_x = int(round(max(gx, min(gx + gw - W, win_x))))
+            oy = int(self.cfg.get("offset_y") or 0)
+            win_y = int(round(a["line"] + oy)) if self.flipped else int(round(a["line"] - oy - H))
 
-        def slot(x, size):
-            if self.flipped:
-                return QRectF(x, 0, size, size * 1.3)
-            return QRectF(x, H - size * 1.3, size, size * 1.3)
+            def slot(x, size):
+                if self.flipped:
+                    return QRectF(x, 0, size, size * 1.3)
+                return QRectF(x, H - size * 1.3, size, size * 1.3)
 
-        base = cx - my / 2 - win_x
-        for s in seq:                          # 왼쪽부터 자리 순서대로
-            s.slot = slot(base + rel[id(s)], s.size)
-        for s in self.sprites():
-            if s.bubble_text:
-                self.layout_bubble(s)
+            base = cx - my / 2 - win_x
+            for s in seq:                          # 왼쪽부터 자리 순서대로
+                s.slot = slot(base + rel[id(s)], s.size)
+            placed = []
+            for s in self.sprites():
+                if s.bubble_text:
+                    self.layout_bubble(s, placed)
+                    placed.append(s.bubble_body)
+            over = self._text_overflow()
+            if over <= 0:
+                break
+            H += over
+        self._placing = True
         self.move(win_x, win_y)
         self.update_mask()
+        self._placing = False
         self.update()
 
-    def layout_bubble(self, s):
+    def _avoid(self, rect, placed):
+        """먼저 놓인 칸과 겹치면 위로(거꾸로 모드는 아래로) 비켜 놓기"""
+        hit = next((o for o in placed if rect.intersects(o)), None)
+        while hit is not None:
+            if self.flipped:
+                rect.moveTop(hit.bottom() + 2)
+            else:
+                rect.moveBottom(hit.top() - 2)
+            hit = next((o for o in placed if rect.intersects(o)), None)
+        return rect
+
+    def _bubble_bodies(self):
+        return [s.bubble_body for s in self.sprites() if s.bubble_path is not None]
+
+    def _text_overflow(self):
+        rects = self._bubble_bodies() + [r for r, _t in self.status_rects().values()]
+        hr, _t = self.hover_rect()
+        if hr is not None:
+            rects.append(hr)
+        if not rects:
+            return 0
+        if self.flipped:
+            return max(0, math.ceil(max(r.bottom() for r in rects) - self.height() + 1))
+        return max(0, math.ceil(1 - min(r.top() for r in rects)))
+
+    def layout_bubble(self, s, placed=()):
         fm = QFontMetrics(self.bfont)
         tr = fm.boundingRect(QRect(0, 0, BUBBLE_W, 4000), TEXT_FLAGS, s.bubble_text)
         pad, tail = 8, 8
@@ -6303,27 +6609,30 @@ class Gomrami(QWidget):
         ax = ir.center().x()
         bx = min(max(2.0, ax - bw / 2), self.width() - bw - 2)
         if self.flipped:      # 캐릭터 아래에 말풍선
-            by = min(self.height() - bh - 2.0, ir.bottom() + 2 + tail)
+            by = ir.bottom() + 2 + tail
         else:                 # 캐릭터 위에 말풍선
-            by = max(2.0, ir.top() - 2 - tail - bh)
-        rect = QRectF(bx, by, bw, bh)
+            by = ir.top() - 2 - tail - bh
+        rect = self._avoid(QRectF(bx, by, bw, bh), placed)
+        s.bubble_body = QRectF(rect)
         path = QPainterPath()
         path.addRoundedRect(rect, 10, 10)
         tx = min(max(rect.left() + 12, ax), rect.right() - 12)
         t = QPainterPath()
         if self.flipped:
             t.moveTo(tx - 6, rect.top() + 1)
-            t.lineTo(ax, rect.top() - tail)
+            tip = ir.bottom() + 2                  # 밀려나도 꼬리는 말한 캐릭터까지
+            t.lineTo(ax, tip)
             t.lineTo(tx + 6, rect.top() + 1)
-            s.bubble_rect = rect.adjusted(-3, -tail - 3, 3, 3)
+            s.bubble_rect = rect.adjusted(-3, tip - rect.top() - 3, 3, 3)
         else:
             t.moveTo(tx - 6, rect.bottom() - 1)
-            t.lineTo(ax, rect.bottom() + tail)
+            tip = ir.top() - 2
+            t.lineTo(ax, tip)
             t.lineTo(tx + 6, rect.bottom() - 1)
-            s.bubble_rect = rect.adjusted(-3, -3, 3, tail + 3)
+            s.bubble_rect = rect.adjusted(-3, -3, 3, tip - rect.bottom() + 3)
         t.closeSubpath()
         s.bubble_path = path.united(t)
-        s.bubble_text_rect = QRectF(bx + pad, by + pad, tr.width(), tr.height())
+        s.bubble_text_rect = QRectF(rect.left() + pad, rect.top() + pad, tr.width(), tr.height())
 
     def unread_total(self):
         return sum(int(v) for v in self.cfg.get("unread", {}).values() if isinstance(v, int))
@@ -6366,7 +6675,23 @@ class Gomrami(QWidget):
         f.setPointSize(8)
         return f
 
+    def status_rects(self):
+        """보이는 상태·음악 칸 전부를 서로, 그리고 말풍선과 안 겹치게 배치"""
+        placed, out = self._bubble_bodies(), {}
+        hr, _t = self.hover_rect()
+        if hr is not None:
+            placed.append(hr)
+        for s in sorted((x for x in self.sprites() if not x.slot.isNull()), key=lambda x: x.slot.center().x()):
+            r, text = self._status_base(s)
+            if r is not None:
+                placed.append(self._avoid(r, placed))
+                out[id(s)] = (r, text)
+        return out
+
     def status_rect(self, s):
+        return self.status_rects().get(id(s), (None, ""))
+
+    def _status_base(self, s):
         """캐릭터 머리 위 작은 상태 메시지 칸 (말풍선이 떠 있으면 숨김)"""
         left = self.focus_left(s)
         np_t = self.np_of(s)
@@ -6387,7 +6712,7 @@ class Gomrami(QWidget):
         w, h = br.width() + 10, br.height() + 4
         ir = s.image_rect()
         x = min(max(1.0, ir.center().x() - w / 2), self.width() - w - 1)
-        y = (ir.bottom() + 3) if self.flipped else max(1.0, ir.top() - h - 3)
+        y = (ir.bottom() + 3) if self.flipped else ir.top() - h - 3
         return QRectF(x, y, w, h), text
 
     def zzz_rect(self, s):
@@ -6533,20 +6858,8 @@ class Gomrami(QWidget):
         self.me.set_bubble(self.line_of(self.me, "hide"), 1200)
         me = self.me
 
-        def go():
-            if self._my_hide:
-                return
-            self.burst(me, ("💨", "💨"), 5)
-            me.clear_bubble()
-            me.hiding = True
-            self.update_mask()
-            self.update()
-            w = PeekWindow(self, me)
-            w.setToolTip(f"{s.name} 화면에 숨는 중 · 우클릭하면 그만 숨기")
-            w.show()
-            self._my_hide = {"s": s, "w": w, "t0": time.monotonic()}
-            QTimer.singleShot(200000, lambda w=w: self._my_hide_end("win") if self._my_hide and self._my_hide["w"] is w else None)
-        QTimer.singleShot(1200, go)
+        mh = self._my_hide = {"s": s}          # 내 화면에는 그대로, 친구 화면에서만 숨음
+        QTimer.singleShot(200000, lambda: self._my_hide_end("win") if self._my_hide is mh else None)
 
     def _my_hide_end(self, result, secs=""):
         """내 캐릭터가 숨바꼭질을 끝내고 나옴. result: caught(들킴) / win(못 찾음) / None(그만둠)"""
@@ -6554,16 +6867,7 @@ class Gomrami(QWidget):
         if not mh:
             return
         self._my_hide = None
-        w = mh["w"]
-        w.timer.stop()
-        w.close()
-        w.deleteLater()
         me, s = self.me, mh["s"]
-        me.hiding = False
-        self.update_mask()
-        self.update()
-        self.burst(me, ("✨", "💫"), 5)
-        me.start_motion("happy", 1.0)
         if result == "caught":
             me.set_bubble(self.line_of(me, "caught"), 3000)
             if s.uid in self.friends and not s.slot.isNull():
@@ -6608,13 +6912,6 @@ class Gomrami(QWidget):
         self.update()
 
     def _seek_end(self, w, found):
-        mh = self._my_hide
-        if mh and mh["w"] is w:                    # 숨어 있는 내 캐릭터를 내가 누름
-            if not found:                            # 우클릭 = 그만 숨기
-                if self.net and mh["s"].uid:
-                    self.net.send_event(mh["s"].uid, "hide_cancel")
-                self._my_hide_end(None)
-            return
         h = self._hide
         if not h or h["w"] is not w:
             return
@@ -8342,8 +8639,8 @@ class Gomrami(QWidget):
         w, h = br.width() + 16, br.height() + 8
         ir = s.image_rect()
         x = min(max(1.0, ir.center().x() - w / 2), self.width() - w - 1)
-        y = (ir.bottom() + 3) if self.flipped else max(1.0, ir.top() - h - 3)
-        return QRectF(x, y, w, h), text
+        y = (ir.bottom() + 3) if self.flipped else ir.top() - h - 3
+        return self._avoid(QRectF(x, y, w, h), self._bubble_bodies()), text
 
     def hover_font(self):
         f = QFont(self.bfont)
@@ -8527,6 +8824,9 @@ class Gomrami(QWidget):
 
     def update_mask(self):
         """투명한 부분은 클릭이 바탕화면으로 통과하도록 마스크 설정"""
+        if not getattr(self, "_placing", False) and self.anchor and self._text_overflow() > 0:
+            self.place()                        # 칸이 늘어 창이 모자라면 다시 배치 (place 가 마스크도 설정)
+            return
         reg = QRegion()
         for q in getattr(self, "particles", []):
             reg = reg.united(QRegion(self._particle_rect(q).toAlignedRect()))
@@ -8619,13 +8919,13 @@ class Gomrami(QWidget):
         self._paint_hover(p)
         self._paint_zzz(p)
         p.setFont(self.bfont)
-        for s in self.sprites():
-            if s.bubble_path is not None:
-                p.setPen(QPen(QColor(40, 40, 40), 1.6))
-                p.setBrush(QColor(255, 255, 255, 245))
-                p.drawPath(s.bubble_path)
-                p.setPen(QColor(20, 20, 20))
-                p.drawText(s.bubble_text_rect, TEXT_FLAGS, s.bubble_text)
+        for s in sorted((x for x in self.sprites() if x.bubble_path is not None),
+                        key=lambda x: -x.bubble_body.bottom() if self.flipped else x.bubble_body.top()):
+            p.setPen(QPen(QColor(40, 40, 40), 1.6))
+            p.setBrush(QColor(255, 255, 255, 245))
+            p.drawPath(s.bubble_path)
+            p.setPen(QColor(20, 20, 20))
+            p.drawText(s.bubble_text_rect, TEXT_FLAGS, s.bubble_text)
         self._paint_particles(p)
         self._paint_note(p)
         self._paint_dnd(p)

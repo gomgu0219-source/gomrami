@@ -84,6 +84,32 @@ for _ in range(8):
     pw = g.PeekWindow(o, s2)
     pw.grab()
     pw.close()
+import types
+from PySide6.QtCore import QRect, QRectF
+from PySide6.QtGui import QFont
+f = O()
+for n in ("_status_base", "hover_rect", "np_line", "np_of", "has_hover_info", "hover_font",
+          "status_font", "_avoid", "_bubble_bodies", "weather_line", "status_rects"):
+    setattr(f, n, types.MethodType(getattr(g.Gomrami, n), f))
+sp = S()
+sp.status, sp.np, sp.bubble_text, sp.bubble_path, sp.hiding, sp.size, sp.online = "공부중", "아주아주 긴 노래 제목 - 아주아주 긴 가수 이름", "", None, False, 80, True
+sp.slot = QRect(0, 0, 80, 80)
+sp.image_rect = lambda: QRectF(100, 500, 80, 80)
+f.me, f._hovering, f.flipped, f.bfont = sp, None, False, QFont()
+f.focus_left, f.friend_gap, f.width, f.sprites = (lambda s: 0), (lambda: 0), (lambda: 1920), (lambda: [sp])
+f.cfg, f.weather_now = {}, None
+r, t = f._status_base(sp)
+assert t == "공부중 🎵", t
+assert f.hover_rect()[0] is None
+f.cfg = {"weather": True, "weather_place": "서울"}
+f._hovering = sp
+r, t = f.hover_rect()
+assert r is not None and sp.np in t, t
+assert f._status_base(sp)[0] is None
+sp.status = ""
+f._hovering = None
+assert f._status_base(sp)[1] == "🎵"
+print("np hover ok", repr(t))
 print("SMOKE OK")
 """
 

@@ -58,7 +58,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.62"
+APP_VERSION = "1.0.63"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -6705,9 +6705,8 @@ class Gomrami(QWidget):
             text = f"🔥 집중 {left // 60}:{left % 60:02d}"
         else:
             text = nl(s.status)
-        if np_t:                                                 # 지금 듣는 노래
-            np_s = np_t if len(np_t) <= NP_SHOW else np_t[:NP_SHOW - 1] + "…"
-            text = (text + "\n" if text else "") + "🎵 " + np_s
+        if np_t:                                                 # 지금 듣는 노래 (제목은 마우스를 올리면)
+            text = (text + " " if text else "") + "🎵"
         br = fm.boundingRect(QRect(0, 0, int(maxw - 10), 2000), WRAP_FLAGS, text)
         w, h = br.width() + 10, br.height() + 4
         ir = s.image_rect()
@@ -6821,6 +6820,11 @@ class Gomrami(QWidget):
         if s is self.me:
             return s.np
         return s.np if s.online else ""
+
+    def np_line(self, s):
+        """마우스를 올렸을 때 보일 지금 듣는 노래 전체 제목"""
+        t = self.np_of(s)
+        return ("🎵 " + t) if t else ""
 
     # ---- 프로그램 사용 시간 ⏱️
     def _usage_tick(self):
@@ -8635,6 +8639,8 @@ class Gomrami(QWidget):
         f = self.hover_font()
         fm = QFontMetrics(f)
         text = self.weather_line(s, "weather_hover", WEATHER_HOVER_DEFAULT)
+        if self.np_line(s):
+            text += "\n" + self.np_line(s)
         br = fm.boundingRect(QRect(0, 0, int(min(220, max(80, self.width() - 24))), 2000), WRAP_FLAGS, text)
         w, h = br.width() + 16, br.height() + 8
         ir = s.image_rect()
@@ -9080,7 +9086,10 @@ class Gomrami(QWidget):
         if s and s is not self.me and not self.has_hover_info(s):     # 날씨 정보가 없는 친구는 이름만
             QToolTip.showText(e.globalPosition().toPoint(),
                               f"{s.name} · {'접속 중' if s.online else '오프라인'} · {self.title_for(self.level_for(int(self.friendship(s.uid)['p'])))} Lv.{self.level_for(int(self.friendship(s.uid)['p']))}"
-                              + "".join("\n" + x for x in self.friend_info_lines(s.uid)), self)
+                              + "".join("\n" + x for x in self.friend_info_lines(s.uid))
+                              + ("\n" + self.np_line(s) if self.np_line(s) else ""), self)
+        elif s is self.me and not self.has_hover_info(s) and self.np_line(s):   # 내 캐릭터: 노래 제목만
+            QToolTip.showText(e.globalPosition().toPoint(), self.np_line(s), self)
         else:
             QToolTip.hideText()
         hr, _ = self.hover_rect()

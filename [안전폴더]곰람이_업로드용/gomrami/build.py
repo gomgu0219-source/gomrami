@@ -46,19 +46,31 @@ saved = []
 o.add_sticker_data = lambda data: saved.append(len(data)) or True
 g.QMessageBox.information = staticmethod(lambda *a, **k: None)
 g.QMessageBox.warning = staticmethod(lambda *a, **k: None)
+g.QInputDialog.getMultiLineText = staticmethod(lambda *a, **k: ("hello\n글자", True))
+import tempfile
+png = os.path.join(tempfile.gettempdir(), "gomrami_smoke.png")
+g.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (png, "png"))
 d = g.DoodleWindow(o, s)
 d.show()
-d.cur = {"c": "#e53935", "w": 12, "p": [(10, 10), (500, 500), (900, 100)], "t": 0}
-d.finish_stroke()
-d.cur = {"c": g.DOODLE_ERASE, "w": 28, "p": [(500, 500)], "t": 0}
-d.finish_stroke()
-d.on_remote("put", "/", {"k1": {"c": "#1e88e5", "w": 5, "p": "1,1 300,700", "t": 5}})
+for tool, _label in g.DOODLE_TOOLS:                  # 모든 도구로 그려 보기
+    d._pick_tool(tool)
+    d.canvas.press((100, 100, 80))
+    d.canvas.move((400, 600, 50))
+    d.canvas.move((800, 300, 100))
+    d.canvas.release()
+    d.canvas.grab()
+d.on_remote("put", "/", {"k1": {"b": "brush", "c": "#1e88e5", "w": 20, "a": 60, "l": 2, "p": "1,1,100 300,700,50", "t": 5, "i": "aa"}})
 d.on_remote("put", "/k2", {"c": "#43a047", "w": 12, "p": "50,50 60,60", "t": 9})
+d.on_remote("put", "/k3", {"b": "text", "c": "#000000", "w": 30, "l": 1, "p": "500,500,100", "tx": "hi", "t": 11, "i": "bb"})
+d.on_remote("put", "/k4", {"b": "del", "ids": "aa", "t": 12})
 d.on_remote("put", "/k1", None)
-d.on_remote("patch", "/", {"k3": {"p": "5,5 6,6"}})
+d.on_remote("patch", "/", {"k5": {"p": "5,5 6,6"}})
 d.canvas.grab()
 d._save_sticker()
 assert saved and saved[0] > 100, saved
+d._save_image()
+assert os.path.exists(png) and os.path.getsize(png) > 1000
+print("strokes", len(d.all_strokes()))
 d.close()
 s2 = S()
 s2.size = 80

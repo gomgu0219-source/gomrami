@@ -110,6 +110,48 @@ sp.status = ""
 f._hovering = None
 assert f._status_base(sp)[1] == "🎵"
 print("np hover ok", repr(t))
+from PySide6.QtGui import QPainter, QImage
+for n in ("_deco_key", "deco_off", "_deco_shift", "deco_rects", "_set_deco_off", "event_badge_rect", "hat_rect",
+          "cake_rect", "event_hat", "_add_deco_actions", "_reset_deco", "_arm_deco", "_text_overflow"):
+    setattr(f, n, types.MethodType(getattr(g.Gomrami, n), f))
+f.event, f.is_bday, f.hover_rect = "newyear", (lambda s: True), (lambda: (None, ""))
+sp.uid, sp.bubble_text = "", ""
+h0 = f.hat_rect(sp)
+f._set_deco_off(sp, "hat", 20, -30)
+assert f.cfg["deco_pos"]["me"]["hat"] == [0.25, -0.375], f.cfg["deco_pos"]
+h1 = f.hat_rect(sp)
+assert abs(h1.left() - h0.left() - 20) < 0.01 and abs(h1.top() - h0.top() + 30) < 0.01, (h0, h1)
+f._set_deco_off(sp, "hat", 9999, 9999)
+assert f.deco_off(sp, "hat") == (80 * g.DECO_LIM, 80 * g.DECO_LIM)
+assert [k for k, _r in f.deco_rects(sp)] == ["cake", "hat"], f.deco_rects(sp)
+f._set_deco_off(sp, "hat", 0, 0)
+assert "me" not in f.cfg["deco_pos"], f.cfg
+f._set_deco_off(sp, "cake", 0, -60)
+f.height = lambda: 700
+assert f._text_overflow() >= 0
+class SP:
+    pass
+fs = SP()
+fs.w, fs.size, fs.uid = f, 80, "f1"
+fs._head_box = lambda: (0.1, 0.5, 0.8)
+fs._paint_hat = types.MethodType(g.Sprite._paint_hat, fs)
+img = QImage(200, 200, QImage.Format.Format_ARGB32)
+img.fill(0)
+for ev, fl in (("newyear", False), ("xmas", True)):
+    f.event, f.flipped = ev, fl
+    f._set_deco_off(fs, "hat", 10, 10)
+    pt = QPainter(img)
+    fs._paint_hat(pt, 50, 100, 80, 80)
+    pt.end()
+from PySide6.QtWidgets import QMenu
+g.save_config = lambda c: None
+f.place = lambda: None
+mn = QMenu()
+f._add_deco_actions(mn, sp)
+print("deco menu", [a.text() for a in mn.actions()])
+f._reset_deco(sp)
+assert "me" not in f.cfg["deco_pos"]
+print("deco ok")
 print("SMOKE OK")
 """
 

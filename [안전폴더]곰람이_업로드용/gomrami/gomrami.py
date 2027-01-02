@@ -58,7 +58,7 @@ except Exception:
 
 APP_NAME = "곰람이"
 APP_ID = "Gomrami"
-APP_VERSION = "1.0.63"
+APP_VERSION = "1.0.64"
 UPDATE_BUBBLE = "업데이트 해야해!"      # 새 버전이 있을 때 말풍선 (누르면 바로 업데이트)
 UPDATE_READY = "🎁 새 버전"              # 새 버전을 받아 둠 말풍선 앞부분 (누르면 지금 바로 바꿈)
 UPDATE_FAIL = "⚠️ 업데이트를 받지 못했어요."   # 업데이트 실패 말풍선 앞부분 (누르면 다운로드 페이지)
@@ -205,6 +205,7 @@ SOUND_EXTS = (".wav", ".mp3", ".ogg", ".m4a", ".flac")
 FRIEND_SIZES = (("나와 같게", 0),) + SIZES
 FRIEND_GAP_MAX = 300      # 친구와 간격 최대(px)
 FRIEND_GAP_MIN = -100     # 그림 여백이 넓으면 겹쳐서 붙일 수 있게
+DECO_LIM = 1.2            # 모자·장식을 옮길 수 있는 거리 (캐릭터 크기의 배수)
 FRIEND_PREF_DEFAULT = {"size": 0, "msg_time": 30, "sound": True, "sound_mode": "friend", "custom_sound": "",
                        "anniv": "", "ddays": []}
 SOUND_SHARE_LIMIT = 200_000   # 이 크기 이하 소리만 친구에게 전달됨
@@ -218,6 +219,7 @@ DEFAULT_CONFIG = {
     "friend_gap": 8,                  # 내 곰람이와 친구 곰람이 사이 간격(px)
     "seat_order": [],                 # 자리 순서 (왼쪽부터, 내 곰람이는 "me")
     "seat_dx": {},                    # 친구 캐릭터마다 직접 옮긴 거리 (px, +는 오른쪽)
+    "deco_pos": {},                   # 캐릭터마다 직접 옮긴 모자·장식 위치 (캐릭터 크기 기준 비율)
     "stickers": [],                   # 내가 만든 이모티콘 파일 이름
     "screen": "",                     # 표시할 모니터 이름 (비우면 주 모니터)
     "chime_text": "{오전오후} {시}시예요!",
@@ -3196,6 +3198,8 @@ class Sprite(QObject):
         s = min(w, h) * max(0.55, min(1.0, hw))
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ox, oy = self.w.deco_off(self, "hat")      # 직접 옮긴 위치
+        p.translate(ox, -oy if self.w.flipped else oy)
         p.translate(x + hx * w + s * 0.06, y + ht * h + s * 0.08)
         p.rotate(10)
         lw = max(1.0, s * 0.014)
@@ -6594,6 +6598,9 @@ class Gomrami(QWidget):
         hr, _t = self.hover_rect()
         if hr is not None:
             rects.append(hr)
+        for s in self.sprites():                          # 위로 옮긴 모자·장식도 잘리지 않게
+            if isinstance(self.cfg.get("deco_pos"), dict) and self._deco_key(s) in self.cfg["deco_pos"]:
+                rects += [r for _k, r in self.deco_rects(s)]
         if not rects:
             return 0
         if self.flipped:
@@ -7105,7 +7112,7 @@ class Gomrami(QWidget):
         ir = s.image_rect()
         sz = max(14.0, ir.width() * 0.34)
         y = (ir.bottom() - sz) if self.flipped else ir.top()
-        return QRectF(ir.right() - sz * 0.85, y - (sz * -0.1 if self.flipped else sz * 0.1), sz, sz)
+        return self._deco_shift(QRectF(ir.right() - sz * 0.85, y - (sz * -0.1 if self.flipped else sz * 0.1), sz, sz), s, "badge")
 
     def hat_rect(self, s):
         """모자가 그려지는 곳 (클릭 영역용, 넉넉하게)"""
@@ -7114,8 +7121,74 @@ class Gomrami(QWidget):
         ir = s.image_rect()
         w = ir.width()
         if self.flipped:
-            return QRectF(ir.left() - w * 0.1, ir.bottom() - ir.height() * 0.4, w * 1.3, ir.height() * 0.4 + w * 0.65)
-        return QRectF(ir.left() - w * 0.1, ir.top() - w * 0.65, w * 1.3, ir.height() * 0.4 + w * 0.65)
+            r = QRectF(ir.left() - w * 0.1, ir.bottom() - ir.height() * 0.4, w * 1.3, ir.height() * 0.4 + w * 0.65)
+        else:
+            r = QRectF(ir.left() - w * 0.1, ir.top() - w * 0.65, w * 1.3, ir.height() * 0.4 + w * 0.65)
+        return self._deco_shift(r, s, "hat")
+
+    # ---- 모자·장식 위치 직접 옮기기 🎩
+    def _deco_key(self, s):
+        return "me" if s is self.me else (s.uid or "")
+
+    def deco_off(self, s, kind):
+        """직접 옮긴 장식 위치 (화면 px, +는 오른쪽·아래)"""
+        d = self.cfg.get("deco_pos")
+        try:
+            fx, fy = ((d.get(self._deco_key(s)) or {}).get(kind) or (0, 0)) if isinstance(d, dict) else (0, 0)
+            fx = max(-DECO_LIM, min(DECO_LIM, float(fx)))
+            fy = max(-DECO_LIM, min(DECO_LIM, float(fy)))
+        except (TypeError, ValueError, AttributeError):
+            return 0.0, 0.0
+        return fx * s.size, fy * s.size
+
+    def _deco_shift(self, r, s, kind):
+        ox, oy = self.deco_off(s, kind)
+        return r.translated(ox, oy) if (ox or oy) else r
+
+    def deco_rects(self, s):
+        """지금 보이는 장식들 (작은 것부터, 끌어 옮길 때 고르는 순서)"""
+        out = []
+        for kind, fn in (("badge", self.event_badge_rect), ("cake", self.cake_rect), ("hat", self.hat_rect)):
+            r = fn(s)
+            if r is not None:
+                out.append((kind, r))
+        return out
+
+    def _set_deco_off(self, s, kind, ox, oy):
+        d = self.cfg.get("deco_pos")
+        if not isinstance(d, dict):
+            d = self.cfg["deco_pos"] = {}
+        key = self._deco_key(s)
+        fx = round(max(-DECO_LIM, min(DECO_LIM, ox / max(1, s.size))), 3)
+        fy = round(max(-DECO_LIM, min(DECO_LIM, oy / max(1, s.size))), 3)
+        e = d.get(key) if isinstance(d.get(key), dict) else {}
+        if fx or fy:
+            e[kind] = [fx, fy]
+        else:
+            e.pop(kind, None)
+        if e:
+            d[key] = e
+        else:
+            d.pop(key, None)
+
+    def _arm_deco(self, s):
+        self._deco_armed = (s, time.monotonic())
+        QToolTip.showText(QCursor.pos(), "모자·장식을 끌어서 옮기세요 (30초 안에)", self)
+
+    def _reset_deco(self, s):
+        d = self.cfg.get("deco_pos")
+        if isinstance(d, dict) and self._deco_key(s) in d:
+            del d[self._deco_key(s)]
+            save_config(self.cfg)
+            self.place()
+
+    def _add_deco_actions(self, m, s):
+        d = self.cfg.get("deco_pos")
+        moved = isinstance(d, dict) and self._deco_key(s) in d
+        if self.deco_rects(s):
+            m.addAction("🎩 모자·장식 위치 옮기기").triggered.connect(lambda *_: self._arm_deco(s))
+        if moved:
+            m.addAction("↺ 모자·장식 위치 되돌리기").triggered.connect(lambda *_: self._reset_deco(s))
 
     def _paint_event_badges(self, p):
         if not self.event or not EVENTS[self.event]["badge"]:
@@ -7282,7 +7355,7 @@ class Gomrami(QWidget):
         ir = s.image_rect()
         sz = max(14.0, ir.width() * 0.38)
         y = (ir.bottom() - sz) if self.flipped else ir.top()
-        return QRectF(ir.left() - sz * 0.15, y - (sz * -0.1 if self.flipped else sz * 0.1), sz, sz)
+        return self._deco_shift(QRectF(ir.left() - sz * 0.15, y - (sz * -0.1 if self.flipped else sz * 0.1), sz, sz), s, "cake")
 
     def _paint_cakes(self, p):
         for s in self.sprites():
@@ -8958,6 +9031,13 @@ class Gomrami(QWidget):
         return None
 
     def mousePressEvent(self, e):
+        da = getattr(self, "_deco_armed", None)
+        if da and e.button() == Qt.MouseButton.LeftButton and time.monotonic() - da[1] < 30:
+            for kind, r in self.deco_rects(da[0]):         # 모자·장식 끌어 옮기기
+                if r.contains(e.position()):
+                    self._deco_drag = (da[0], kind, e.globalPosition(), self.deco_off(da[0], kind))
+                    self.setCursor(Qt.CursorShape.SizeAllCursor)
+                    return
         xr = self.box_rect()
         if xr is not None and e.button() == Qt.MouseButton.LeftButton and xr.adjusted(-2, -2, 2, 2).contains(e.position()):
             self.open_box()                               # 받은 명절 선물 상자 열기
@@ -9049,6 +9129,13 @@ class Gomrami(QWidget):
             self._show_menu(s)
 
     def mouseMoveEvent(self, e):
+        dd = getattr(self, "_deco_drag", None)
+        if dd and (e.buttons() & Qt.MouseButton.LeftButton):
+            s, kind, p0, (ox, oy) = dd
+            dv = e.globalPosition() - p0
+            self._set_deco_off(s, kind, ox + dv.x(), oy + dv.y())
+            self.place()
+            return
         nd = getattr(self, "_nudge", None)
         if nd and (e.buttons() & Qt.MouseButton.LeftButton):
             s, x0, dx0 = nd
@@ -9106,6 +9193,12 @@ class Gomrami(QWidget):
         super().leaveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and getattr(self, "_deco_drag", None):
+            self._deco_armed = (self._deco_drag[0], time.monotonic())   # 30초 동안 더 옮길 수 있게
+            self._deco_drag = None
+            self.unsetCursor()
+            save_config(self.cfg)
+            return
         if e.button() == Qt.MouseButton.LeftButton and getattr(self, "_nudge", None):
             self._nudge = None
             self.unsetCursor()
@@ -9248,6 +9341,7 @@ class Gomrami(QWidget):
                 m.addAction(f"집중 그만 (남은 {left // 60}분)").triggered.connect(lambda *_: self.stop_focus())
             else:
                 m.addAction(f"집중 시작 ({int(self.cfg.get('focus_minutes', 25))}분) 🔥").triggered.connect(lambda *_: self.start_focus())
+            self._add_deco_actions(m, s)
             if self.friends:
                 m.addSeparator()
                 self._add_seat_actions(m, s)
@@ -9265,6 +9359,7 @@ class Gomrami(QWidget):
             a.setEnabled(bool(self.net and self.net.visible))
             m.addAction("이 친구 설정…").triggered.connect(lambda *_, s=s: self.open_settings("friends", s.uid))
             m.addSeparator()
+            self._add_deco_actions(m, s)
             self._add_seat_actions(m, s)
         m.exec(QCursor.pos())
 
